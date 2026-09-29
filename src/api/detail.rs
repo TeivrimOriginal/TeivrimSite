@@ -36,7 +36,7 @@ pub fn load_detail(
                 r.get::<_, Option<i64>>(14)?,    // episodes
                 r.get::<_, Option<i64>>(15)?,    // chapters
                 r.get::<_, Option<i64>>(16)?,    // volumes
-                r.get::<_, Option<String>>(17)?, // country
+                r.get::<_, Option<String>>(17)?, // country_of_origin
                 r.get::<_, Option<i64>>(18)?,    // is_adult
                 r.get::<_, Option<i64>>(19)?,    // is_licensed
                 r.get::<_, Option<String>>(20)?, // season
@@ -192,6 +192,22 @@ const DETAIL_COLUMNS: &str = "a.anilist_id, a.kitsu_id, a.shikimori_id, a.mal_id
     a.classifications_json, a.relations_json, a.external_links_json, a.streaming_json, \
     a.recommendations_json, a.characters_json, a.staff_json, \
     a.updated_at";
+
+    /// The column names in [`DETAIL_COLUMNS`], in order, with the `a.` prefix
+    /// and the `\` line continuations removed.
+    ///
+    /// Exists for the test that pins the projection to the reader; production
+    /// has no use for it, which is why the lint on an unused function is
+    /// expected here rather than a sign the function is dead.
+    #[cfg(test)]
+    pub fn detail_column_names() -> Vec<String> {
+        DETAIL_COLUMNS
+            .replace("\\\n", " ")
+            .split(',')
+            .map(|c| c.trim().trim_start_matches("a.").to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    }
 
 fn watch_url(site: &str, id: &str) -> String {
     match site.to_ascii_lowercase().as_str() {
@@ -911,9 +927,67 @@ mod tests {
         assert_eq!(distinct_values(&c, Facet::Format).unwrap(), vec!["Movie", "ONA", "OVA", "TV"]);
     }
 
+    /// The projection and the reader are two parsers of the same row, and a
+    /// column added to one and not the other does not fail — it shifts every
+    /// field after it. The reader is annotated with the column it expects at
+    /// each position, and this asserts the two lists are the same list, in the
+    /// same order, position by position.
+    ///
+    /// Reading the comment rather than trusting it is the point: the comment is
+    /// what a future editor updates, so a check that the comment matches the
+    /// projection also checks that the editor will be caught.
     #[test]
-    fn year_bounds_ignore_yearless_titles() {
-        let c = conn();
+    fn every_projected_column_is_read_at_the_position_it_is_written() {
+        let source = include_str!("detail.rs");
+        // The reader is the tuple of `r.get(N)` calls, in order, up to the line
+        // that closes it. Everything after that is the mapping onto the struct.
+        let start = source
+            .find("r.get::<_, Option<i64>>(0)?, // anilist_id")
+            .expect("начало чтения строки в detail.rs");
+        // Up to the line that closes the tuple. Ending on a column name instead
+        // would cut the slice one line short and read as a missing annotation.
+        let end = source[start..]
+            .find("\n            ))")
+            .expect("конец чтения строки в detail.rs")
+            + start;
+
+        let read: Vec<(usize, String)> = source[start..end]
+            .lines()
+            .filter_map(|l| {
+                let at = l.find("r.get::<_, Option<")?;
+                let after = &l[at..];
+                let open = after.find('(')?;
+                let close = after[open + 1..].find(')')? + open + 1;
+                let index: usize = after[open + 1..close].parse().expect("индекс колонки");
+                let comment = l.split("//").nth(1)?.trim().to_string();
+                Some((index, comment))
+            })
+            .collect();
+        assert!(read.len() > 40, "разобрано {} колонок", read.len());
+
+        let columns = detail_column_names();
+        assert!(
+            read.len() == columns.len(),
+            "читается {} колонок, а выбирается {}",
+            read.len(),
+            columns.len()
+        );
+        for (index, comment) in read.iter() {
+            assert_eq!(
+                comment,
+                &columns[*index],
+                "позиция {} читает не то, что выбирается",
+                index
+            );
+        }
+        // And they are read in order, so a reordering cannot pass either.
+        let indices: Vec<usize> = read.iter().map(|(i, _)| *i).collect();
+        let expected: Vec<usize> = (0..columns.len()).collect();
+        assert_eq!(indices, expected, "колонки читаются не по порядку");
+    }
+
+    #[test]
+    fn year_bounds_ignore_yearless_titles() {        let c = conn();
         c.execute("INSERT INTO anime (uid, start_year, created_at) VALUES ('al:1', 2013, 1)", [])
             .unwrap();
         c.execute("INSERT INTO anime (uid, start_year, created_at) VALUES ('al:2', 2003, 1)", [])

@@ -378,6 +378,22 @@ pub fn summary_columns() -> &'static str {
     SUMMARY_COLUMNS
 }
 
+/// The first of several optional strings that actually has something in it.
+///
+/// `Option::or` treats `Some("")` as a value, and the sources do send empty
+/// strings: a title with no art arrives as `"coverLarge": ""`, and a title whose
+/// Russian name was never filled in arrives as `"titleRussian": ""`. Chaining
+/// `or` therefore preferred the blank over the real answer three sizes down, and
+/// a card asked the image proxy for an empty url, or showed no title at all.
+///
+/// The order is the preference, so callers pass it in the order they mean.
+fn first_present(values: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    values
+        .into_iter()
+        .flatten()
+        .find(|v| !v.trim().is_empty())
+}
+
 pub fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AnimeSummary> {
     let title_romaji: Option<String> = row.get(1)?;
     let title_english: Option<String> = row.get(2)?;
@@ -388,12 +404,13 @@ pub fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AnimeSummary> {
     let cover_small: Option<String> = row.get(7)?;
     let genres_json: Option<String> = row.get(20)?;
 
-    let title = title_russian
-        .clone()
-        .or_else(|| title_romaji.clone())
-        .or_else(|| title_english.clone())
-        .or_else(|| title_native.clone())
-        .unwrap_or_else(|| "Без названия".to_string());
+    let title = first_present([
+        title_russian.clone(),
+        title_romaji.clone(),
+        title_english.clone(),
+        title_native.clone(),
+    ])
+    .unwrap_or_else(|| "Без названия".to_string());
 
     Ok(AnimeSummary {
         uid: row.get(0)?,
@@ -402,7 +419,7 @@ pub fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AnimeSummary> {
         title_english,
         title_russian,
         title_native,
-        cover: cover_large.or(cover_medium).or(cover_small),
+        cover: first_present([cover_large, cover_medium, cover_small]),
         cover_color: row.get(8)?,
         score: row.get(9)?,
         score_source: row.get(10)?,
@@ -977,6 +994,164 @@ mod tests {
         assert_eq!(escape_like("a_b"), "a\\_b");
         assert_eq!(escape_like("c:\\path"), "c:\\\\path");
         assert_eq!(escape_like("plain"), "plain");
+    }
+
+    /// The projection and the reader are two parsers of the same row, and they
+    /// can only be kept in step by remembering to update both.
+    ///
+    /// `SUMMARY_COLUMNS` is a string of names and `summary_from_row` reads by
+    /// position, so a column added to one and not the other does not fail — it
+    /// shifts every field after it, and a grid card ends up with the format in
+    /// the status field and nothing anywhere says why. Three of the same class
+    /// turned up in one round elsewhere (a host scan against `reqwest::Url`,
+    /// `host_str()` against an authority, camelCase against snake_case), so this
+    /// is the shape of mistake this project actually makes.
+    ///
+    /// Each column therefore gets a distinguishable value and the mapping is
+    /// asserted field by field: a swap shows up as the wrong value in the wrong
+    /// field, and a missing column as a null where the reader expects something.
+    #[test]
+    fn every_projected_column_lands_in_the_field_it_names() {
+        use crate::db::testing::conn;
+
+        let c = conn();
+        // One distinct string per text column, so a shift cannot go unnoticed by
+        // two columns happening to hold the same value.
+        c.execute(
+            "INSERT INTO anime (
+                uid, title_romaji, title_english, title_russian, title_native,
+                cover_large, cover_medium, cover_small, cover_color,
+                score_source, format, status, season, country_of_origin,
+                is_adult, start_year, season_year, duration, episodes,
+                score, genres_json
+             ) VALUES (
+                'al:1', 'romaji', 'english', 'russian', 'native',
+                'large', 'medium', 'small', '#abcdef',
+                'anilist', 'TV', 'FINISHED', 'spring', 'Japan',
+                1, 2013, 2013, 24, 25, 84, '[\"Боевик\"]'
+             )",
+            [],
+        )
+        .expect("вставка");
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {} FROM anime a WHERE a.uid = ?1",
+                SUMMARY_COLUMNS
+            ))
+            .expect("запрос");
+        let row = stmt.query_row(["al:1"], summary_from_row).expect("строка");
+
+        assert_eq!(row.uid, "al:1");
+        assert_eq!(row.title_romaji.as_deref(), Some("romaji"));
+        assert_eq!(row.title_english.as_deref(), Some("english"));
+        assert_eq!(row.title_russian.as_deref(), Some("russian"));
+        assert_eq!(row.title_native.as_deref(), Some("native"));
+        assert_eq!(row.cover.as_deref(), Some("large"), "обложка выбирается по размеру");
+        assert_eq!(row.cover_color.as_deref(), Some("#abcdef"));
+        assert_eq!(row.score, Some(84));
+        assert_eq!(row.score_source.as_deref(), Some("anilist"));
+        assert_eq!(row.format.as_deref(), Some("TV"));
+        assert_eq!(row.status.as_deref(), Some("FINISHED"));
+        assert_eq!(row.season.as_deref(), Some("spring"));
+        assert_eq!(row.country.as_deref(), Some("Japan"));
+        assert!(row.is_adult);
+        assert_eq!(row.year, Some(2013));
+        assert_eq!(row.season_year, Some(2013));
+        assert_eq!(row.duration, Some(24));
+        assert_eq!(row.episodes, Some(25));
+        assert_eq!(row.genres.len(), 1);
+        assert_eq!(row.genres[0].name, "Боевик");
+    }
+
+    /// The `cover` field is the one that is not a straight read: it picks the
+    /// largest of the three and skips blanks, so a shift in those columns is
+    /// invisible if the other two happen to be null, and an empty string used to
+    /// win over a real value two sizes down.
+    #[test]
+    fn the_cover_falls_back_through_the_three_sizes() {
+        use crate::db::testing::conn;
+        let c = conn();
+        for (uid, large, medium, small) in [
+            ("al:1", "large", "", ""),
+            ("al:2", "", "medium", ""),
+            ("al:3", "", "", "small"),
+            ("al:4", "", "", ""),
+            // The case that was broken: a blank is not a value.
+            ("al:5", "", "medium", "small"),
+            ("al:6", "  ", "medium", "small"),
+            ("al:7", "", "", ""),
+        ] {
+            c.execute(
+                "INSERT INTO anime (uid, is_adult, cover_large, cover_medium, cover_small, created_at)
+                 VALUES (?1, 0, ?2, ?3, ?4, 1)",
+                rusqlite::params![uid, large, medium, small],
+            )
+            .expect("вставка");
+        }
+        let mut stmt = c
+            .prepare(&format!("SELECT {} FROM anime a ORDER BY a.uid", SUMMARY_COLUMNS))
+            .expect("запрос");
+        let covers: Vec<Option<String>> = stmt
+            .query_map([], summary_from_row)
+            .expect("строки")
+            .flatten()
+            .map(|r| r.cover)
+            .collect();
+        assert_eq!(
+            covers,
+            vec![
+                Some("large".to_string()),
+                Some("medium".to_string()),
+                Some("small".to_string()),
+                None,
+                Some("medium".to_string()),
+                Some("medium".to_string()),
+                None,
+            ]
+        );
+    }
+
+    /// A row whose preferred title is an empty string still gets a title.
+    ///
+    /// The same rule as the cover: `"titleRussian": ""` is what a source sends
+    /// for a title it has no Russian name for, and `Option::or` preferred it, so
+    /// the card rendered with no title at all while the row plainly had one.
+    #[test]
+    fn a_blank_preferred_title_does_not_blank_the_card() {
+        use crate::db::testing::conn;
+        let c = conn();
+        c.execute(
+            "INSERT INTO anime (uid, title_romaji, title_russian, is_adult, created_at)
+             VALUES ('al:1', 'Shingeki', '', 0, 1)",
+            [],
+        )
+        .expect("вставка");
+        c.execute(
+            "INSERT INTO anime (uid, title_romaji, is_adult, created_at)
+             VALUES ('al:2', 'Shingeki', 0, 1)",
+            [],
+        )
+        .expect("вставка");
+        let mut stmt = c
+            .prepare(&format!("SELECT {} FROM anime a ORDER BY a.uid", SUMMARY_COLUMNS))
+            .expect("запрос");
+        let titles: Vec<String> = stmt
+            .query_map([], summary_from_row)
+            .expect("строки")
+            .flatten()
+            .map(|r| r.title)
+            .collect();
+        assert_eq!(titles, vec!["Shingeki".to_string(), "Shingeki".to_string()]);
+    }
+
+    /// With nothing at all to show, the card says so rather than rendering an
+    /// empty line.
+    #[test]
+    fn a_row_with_no_title_at_all_still_gets_one() {
+        assert_eq!(first_present([None, None, None]), None);
+        assert_eq!(first_present([Some("  ".into()), Some("x".into())]).as_deref(), Some("x"));
+        assert_eq!(first_present([Some("a".into()), Some("b".into())]).as_deref(), Some("a"));
+        assert_eq!(first_present(Vec::<Option<String>>::new()), None);
     }
 
     // ------------------------------------------------------------- genres
