@@ -516,6 +516,21 @@ pub fn mark_error(conn: &Connection, source: &str, task: &str, err: &str) {
     }
 }
 
+/// Records that the open tasks of a pass will not be finished by it.
+///
+/// `finished = 0` is the whole test: a pass that got to the end left nothing
+/// open, and anything still open was either interrupted or abandoned. Returns
+/// how many rows it marked, so a caller can say "nothing to report" without a
+/// second query.
+pub fn mark_interrupted(conn: &Connection, reason: &str) -> Result<usize, rusqlite::Error> {
+    let short: String = reason.chars().take(400).collect();
+    conn.execute(
+        "UPDATE sync_state SET last_error = ?1, updated_at = ?2
+         WHERE finished = 0 AND last_error IS NOT 'процесс был перезапущен'",
+        rusqlite::params![short, now_ts()],
+    )
+}
+
 /// Forgets that any task ever finished, so the next pass starts from page one
 /// of every sort again.
 ///

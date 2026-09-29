@@ -178,6 +178,14 @@ pub async fn run_all(ctx: Ctx) -> bool {
 
 /// The body of a pass, for a caller that already holds the [`RunGuard`].
 pub async fn run_claimed(ctx: Ctx) {
+    // Before anything can fail. A pass that ends with tasks still open was
+    // either interrupted or gave up, and the flag alone cannot say which — it is
+    // released by `Drop` either way, so the progress page went from "running"
+    // straight back to "idle" with nothing in between. A panic inside a loader
+    // was the worst case: `mark_error` is never reached on the way out, so the
+    // record of the crash existed only in the log of a process that had already
+    // died.
+    let _pass = PassGuard { ctx: ctx.clone() };
     clear_abort();
 
     let started = std::time::Instant::now();
@@ -257,8 +265,36 @@ pub async fn run_claimed(ctx: Ctx) {
     ));
 }
 
-async fn db_mark(ctx: &Ctx, source: &str) -> Result<(), String> {
-    let conn = ctx.db.conn().map_err(|e| e.to_string())?;
+/// Leaves a record of a pass that did not get to the end.
+///
+/// A guard rather than a call at the end, because the two ways a pass stops
+/// early — a panic inside a loader and an operator pressing stop — both unwind
+/// past the place a closing call would have to sit. `Drop` runs for both.
+///
+/// The message distinguishes them: a deliberate stop is not a failure, and an
+/// operator who stopped a multi-hour import should not find a red row on the
+/// progress page afterwards.
+struct PassGuard {
+    ctx: Ctx,
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        let reason = if self.ctx.abort_requested() {
+            "синхронизация остановлена по запросу"
+        } else {
+            "проход прерван, не все задачи завершены"
+        };
+        let result = self.ctx.db.with(|c| crate::db::mark_interrupted(c, reason));
+        match result {
+            Ok(0) => {}
+            Ok(n) => crate::error::log_warn(&format!("[sync] {} ({} задач)", reason, n)),
+            Err(e) => log_error(&format!("[sync] не удалось записать итог прохода: {}", e)),
+        }
+    }
+}
+
+async fn db_mark(ctx: &Ctx, source: &str) -> Result<(), String> {    let conn = ctx.db.conn().map_err(|e| e.to_string())?;
     crate::db::mark_started(&conn, source).map_err(|e| e.to_string())
 }
 
@@ -732,6 +768,139 @@ mod tests {
         let _held = try_begin_run().expect("флаг");
         assert!(!run_all(idle_ctx()).await, "второй проход должен быть пропущен");
         assert!(is_running(), "пропущенный проход не должен снимать чужой флаг");
+    }
+
+    // ------------------------------------------------ the record of a pass
+
+    /// The guard, exercised directly. A real pass takes hours and talks to three
+    /// foreign APIs, so what is under test is the thing around it.
+    fn open_tasks(ctx: &Ctx) -> Vec<(String, String, Option<String>)> {
+        let conn = ctx.db.conn().expect("соединение");
+        let mut stmt = conn
+            .prepare("SELECT source, task, last_error FROM sync_state WHERE finished = 0 ORDER BY source, task")
+            .expect("запрос");
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("строки");
+        rows.flatten().collect()
+    }
+
+    fn finish_all(ctx: &Ctx) {
+        let conn = ctx.db.conn().expect("соединение");
+        conn.execute("UPDATE sync_state SET finished = 1", []).expect("закрыть");
+    }
+
+    #[test]
+    fn a_pass_that_ends_with_open_tasks_says_so() {
+        let ctx = idle_ctx();
+        {
+            let c = ctx.db.conn().unwrap();
+            crate::db::save_checkpoint(&c, "anilist", "sort:ID", 3, 100, false).unwrap();
+        }
+        {
+            let _pass = PassGuard { ctx: ctx.clone() };
+            // Still inside the pass: nothing is written yet.
+            assert!(open_tasks(&ctx)[0].2.is_none(), "запись сделана в середине прохода");
+        }
+        let after = open_tasks(&ctx);
+        assert_eq!(after.len(), 1);
+        assert!(
+            after[0].2.as_deref().unwrap_or("").contains("прерван"),
+            "причина: {:?}",
+            after[0].2
+        );
+    }
+
+    #[test]
+    fn a_pass_that_finished_everything_writes_nothing() {
+        // The common case by far: marking 40 000 finished tasks as broken
+        // because one of them had an error two hours ago would make the progress
+        // page useless.
+        let ctx = idle_ctx();
+        {
+            let c = ctx.db.conn().unwrap();
+            crate::db::save_checkpoint(&c, "anilist", "sort:ID", 900, 100, true).unwrap();
+            crate::db::save_checkpoint(&c, "kitsu", "sort:ID", 500, 100, true).unwrap();
+        }
+        {
+            let _pass = PassGuard { ctx: ctx.clone() };
+        }
+        assert!(open_tasks(&ctx).is_empty(), "завершённый проход оставил открытые задачи");
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_is_not_reported_as_a_failure() {
+        // A multi-hour import stopped on purpose should not leave a red row; the
+        // operator knows they stopped it and the log line already says so.
+        //
+        // The abort flag is process-wide, so this takes the crate lock like the
+        // other tests that touch it — otherwise it decides which of the two
+        // messages a concurrent pass gets.
+        let _serial = RUN_FLAG_LOCK.lock().await;
+        let ctx = idle_ctx();
+        {
+            let c = ctx.db.conn().unwrap();
+            crate::db::save_checkpoint(&c, "anilist", "sort:ID", 3, 100, false).unwrap();
+        }
+        request_abort();
+        {
+            let _pass = PassGuard { ctx: ctx.clone() };
+        }
+        clear_abort();
+        let after = open_tasks(&ctx);
+        assert_eq!(after.len(), 1);
+        let reason = after[0].2.as_deref().unwrap_or("");
+        assert!(reason.contains("остановлена по запросу"), "причина: {:?}", reason);
+        assert!(!reason.contains("прерван"), "причина подана как сбой: {:?}", reason);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_pass_still_leaves_a_record() {
+        // The case this exists for: the flag is released by `Drop` either way, so
+        // without the guard the progress page goes from "running" to "idle" with
+        // nothing written, and the only trace of the crash was a log line in a
+        // process that had already died.
+        let _serial = RUN_FLAG_LOCK.lock().await;
+        let ctx = idle_ctx();
+        {
+            let c = ctx.db.conn().unwrap();
+            crate::db::save_checkpoint(&c, "shikimori", "order:rating", 7, 100, false).unwrap();
+        }
+        request_abort();
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = PassGuard { ctx: ctx.clone() };
+            clear_abort();
+            panic!("имитация падения загрузчика");
+        }));
+        clear_abort();
+        assert!(crashed.is_err());
+        let after = open_tasks(&ctx);
+        assert_eq!(after.len(), 1, "падение не оставило открытых задач в базе");
+        assert!(after[0].2.is_some(), "падение не записало причину");
+    }
+
+    #[test]
+    fn finishing_the_tasks_first_makes_the_guard_a_no_op() {
+        // Both halves in one place: the guard is armed, the pass does its work,
+        // and the closing update has nothing to match.
+        let ctx = idle_ctx();
+        {
+            let c = ctx.db.conn().unwrap();
+            crate::db::save_checkpoint(&c, "anilist", "sort:ID", 3, 100, false).unwrap();
+        }
+        {
+            let _pass = PassGuard { ctx: ctx.clone() };
+            finish_all(&ctx);
+        }
+        let conn = ctx.db.conn().unwrap();
+        let marked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state WHERE last_error IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 0, "завершённые задачи получили ошибку");
     }
 
     #[tokio::test]
