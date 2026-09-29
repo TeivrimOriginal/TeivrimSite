@@ -159,35 +159,89 @@ fn placeholder() -> HttpResponse {
         .body(PLACEHOLDER.to_vec())
 }
 
+/// The host the HTTP client will actually connect to, or `None` if it is not
+/// one this endpoint serves.
+///
+/// The authority is read with the same parser `reqwest` uses instead of by
+/// scanning for the first `/`, because the two disagree on inputs an attacker
+/// controls. For a special scheme a backslash terminates the authority, so
+/// `https://evil.example\@s4.anilist.co/x.jpg` is served by **evil.example** —
+/// while a scan for `/` sees the whole `evil.example\@s4.anilist.co`, takes the
+/// part after the `@` and reads it as `s4.anilist.co`. That is an allow-list
+/// bypass into whatever the deployment can reach, including loopback and the
+/// cloud metadata address the list exists to keep out.
+///
+/// The parsed form is not handed back, only the original string: the client
+/// then parses exactly the bytes that were authorised, so there is no second
+/// place for the two readings to diverge.
+fn authorized_host(decoded: &str) -> Option<String> {
+    let url = reqwest::Url::parse(decoded).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    ALLOWED_HOSTS.contains(&host.as_str()).then_some(host)
+}
+
 fn parse_and_authorize(raw: &str) -> ApiResult<String> {
     let decoded = percent_encoding::percent_decode_str(raw)
         .decode_utf8()
         .map_err(|_| ApiError::bad("некорректный URL"))?
         .into_owned();
 
-    let rest = decoded
-        .strip_prefix("https://")
-        .or_else(|| decoded.strip_prefix("http://"))
-        .ok_or_else(|| ApiError::bad("поддерживаются только http(s) URL"))?;
-
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    let host = rest[..host_end].to_ascii_lowercase();
-    let host = host.split('@').next_back().unwrap_or(&host);
-    let host = host.split(':').next().unwrap_or(host);
-
-    if !ALLOWED_HOSTS.contains(&host) {
-        // Generic message: do not hand the caller the allow-list.
+    if authorized_host(&decoded).is_none() {
+        // One message for "not http(s)", "unparseable" and "not on the list":
+        // the caller learns nothing about the allow-list.
         return Err(ApiError::bad("источник изображений не разрешён"));
     }
     Ok(decoded)
 }
 
+/// Whether a redirect may be followed, on the same terms as [`ALLOWED_HOSTS`].
+///
+/// Split out of the client builder so the rule can be tested against a real
+/// local server instead of only being read.
+fn redirect_allowed(url: &reqwest::Url, extra: &[String]) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host_str() {
+        // `Url` lower-cases an ASCII host itself, but the list is written in
+        // lower case and an IDN host arrives punycoded, so compare as stored.
+        Some(h) => ALLOWED_HOSTS.contains(&h) || extra.iter().any(|e| e == h),
+        None => false,
+    }
+}
+
 fn client() -> ApiResult<reqwest::Client> {
+    build_client(&[])
+}
+
+/// `extra` widens the allow-list for the redirect rule only, and exists so a
+/// test can point the client at a loopback server. Production passes nothing.
+fn build_client(extra: &[String]) -> ApiResult<reqwest::Client> {
     use std::time::Duration as D;
+    let extra = extra.to_vec();
     reqwest::Client::builder()
         .timeout(D::from_secs(12))
         .connect_timeout(D::from_secs(5))
         .user_agent("anime-db/2.0 (+https://github.com/TeivrimOriginal/TeivrimSite)")
+        // The allow-list is only worth anything if it holds for every hop.
+        // `reqwest` follows up to ten redirects by default, so an allowed CDN
+        // answering `302 Location: http://169.254.169.254/…` would walk the
+        // request straight out of the list — the same bypass as a crafted
+        // `u=`, only with a cooperating server in the middle.
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if redirect_allowed(attempt.url(), &extra) {
+                attempt.follow()
+            } else {
+                log_warn(&format!(
+                    "[img] редирект на неразрешённый хост отклонён: {}",
+                    attempt.url()
+                ));
+                attempt.stop()
+            }
+        }))
         .build()
         .map_err(|e| {
             log_warn(&format!("[img] не удалось создать клиент: {}", e));
@@ -326,6 +380,160 @@ mod tests {
     #[test]
     fn a_url_without_a_path_is_still_a_valid_target() {
         assert_eq!(allowed("https://shikimori.one"), "https://shikimori.one");
+    }
+
+    // ------------------------------------------- the check and the client
+
+    /// The invariant the allow-list exists to provide: whatever the checker
+    /// lets through, the client connects to an allowed host.
+    ///
+    /// Written as a property over a corpus rather than as one case per trick,
+    /// because the previous implementation failed on an input nobody thought
+    /// to enumerate. Every accepted URL is re-parsed with `reqwest`'s own
+    /// parser — the one that decides where the bytes go — and the two answers
+    /// have to be the same host.
+    #[test]
+    fn an_accepted_url_is_served_by_the_host_that_was_approved() {
+        let corpus = [
+            // The bypass itself: a backslash ends the authority for http(s), so
+            // this is evil.example wearing an allowed host as a disguise.
+            "https://evil.example\\@s4.anilist.co/x.jpg",
+            "https://s4.anilist.co\\@evil.example/x.jpg",
+            "https://evil.example\\s4.anilist.co/x.jpg",
+            // Userinfo, in both orders, and with the separators spelled oddly.
+            "https://s4.anilist.co@evil.example/x.jpg",
+            "https://evil.example@s4.anilist.co/x.jpg",
+            "https://s4.anilist.co%40evil.example/x.jpg",
+            // Tab and newline are stripped by the URL parser before it looks at
+            // the authority, so a host that reads as allowed can be another one.
+            "https://s4.anilist.co\t@evil.example/x.jpg",
+            "https://ev\til.example/x.jpg",
+            // Host-shaped prefixes and suffixes.
+            "https://s4.anilist.co.evil.example/x.jpg",
+            "https://evil-s4.anilist.co/x.jpg",
+            "https://nots4.anilist.co/x.jpg",
+            "https://s4.anilist.co:8080/x.jpg",
+            "https://[::1]/x.jpg",
+            "https://127.0.0.1/x.jpg",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost:8080/",
+            // Schemes and shapes that are not an image fetch at all.
+            "file:///etc/passwd",
+            "ftp://s4.anilist.co/x.jpg",
+            "javascript:alert(1)",
+            "https:/\\/s4.anilist.co/x.jpg",
+            "https:\\\\s4.anilist.co\\x.jpg",
+            "https:////s4.anilist.co/x.jpg",
+            "https://s4.anilist.co\\.evil.example/x.jpg",
+            "///s4.anilist.co/x.jpg",
+            // And the ordinary ones, which must keep working.
+            "https://s4.anilist.co/cover.jpg",
+            "https://media.kitsu.app/cover.jpg",
+            "http://s4.anilist.co/cover.jpg",
+        ];
+        assert!(corpus.len() >= 20, "корпус сократился: {}", corpus.len());
+
+        for raw in corpus {
+            // The property is one-directional: a rejection is always safe, so
+            // only an acceptance has to be justified.
+            let Ok(ok) = parse_and_authorize(raw) else {
+                continue;
+            };
+            let host = reqwest::Url::parse(&ok)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .unwrap_or_else(|| panic!("{}: клиент не смог разобрать принятый URL", raw));
+            assert!(
+                ALLOWED_HOSTS.contains(&host.as_str()),
+                "{}: проверка пропустила, но клиент пойдёт на {}",
+                raw,
+                host
+            );
+        }
+    }
+
+    #[test]
+    fn a_backslash_cannot_smuggle_a_host_past_the_allow_list() {
+        // The specific case, spelled out so a regression names itself: the
+        // string contains an allowed host and the request would go elsewhere.
+        let attack = "https://evil.example\\@s4.anilist.co/x.jpg";
+        rejected(attack);
+        let real = reqwest::Url::parse(attack).expect("url");
+        assert_eq!(real.host_str(), Some("evil.example"), "тест перестал быть атакой");
+    }
+
+    // ----------------------------------------------------- the redirect
+
+    #[test]
+    fn a_redirect_off_the_allow_list_is_refused() {
+        for target in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/",
+            "https://evil.example/x.jpg",
+            "file:///etc/passwd",
+            "https://s4.anilist.co.evil.example/x.jpg",
+        ] {
+            let url = reqwest::Url::parse(target).expect(target);
+            assert!(!redirect_allowed(&url, &[]), "{} не должен быть разрешён", target);
+        }
+    }
+
+    #[test]
+    fn a_redirect_inside_the_allow_list_is_followed() {
+        // CDNs do redirect between their own hosts, so this has to keep
+        // working or every cover that 302s turns into a placeholder.
+        for target in [
+            "https://s4.anilist.co/cover.jpg",
+            "https://media.kitsu.app/media/x.jpg",
+        ] {
+            let url = reqwest::Url::parse(target).expect(target);
+            assert!(redirect_allowed(&url, &[]), "{} должен быть разрешён", target);
+        }
+    }
+
+    /// End to end: a server on the allow-list redirects to a server that is
+    /// not, and the second one is never reached.
+    #[tokio::test]
+    async fn a_permitted_host_cannot_redirect_the_proxy_off_the_list() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // The target that must never be read.
+        let secret = TcpListener::bind("127.0.0.1:0").expect("bind secret");
+        let secret_port = secret.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = secret.accept() {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\nSECRET");
+            }
+        });
+
+        // The allowed host, which redirects to it.
+        let cdn = TcpListener::bind("127.0.0.1:0").expect("bind cdn");
+        let cdn_port = cdn.local_addr().unwrap().port();
+        let location = format!("http://127.0.0.1:{}/x.png", secret_port);
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = cdn.accept() {
+                let _ = s.read(&mut [0u8; 256]);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\n\r\n",
+                        location
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let client = build_client(&[format!("127.0.0.1:{}", cdn_port)]).expect("client");
+        let res = client
+            .get(format!("http://127.0.0.1:{}/cover.png", cdn_port))
+            .send()
+            .await
+            .expect("send");
+
+        // Stopped at the redirect: the 302 itself, not the image behind it.
+        assert_eq!(res.status().as_u16(), 302, "редирект был пройден");
+        assert_eq!(res.url().port(), Some(cdn_port), "ответ пришёл не с CDN");
     }
 
     // ---------------------------------------------------------- the cache
