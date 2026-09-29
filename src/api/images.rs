@@ -357,6 +357,9 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     fn allowed(raw: &str) -> String {
         parse_and_authorize(raw).unwrap_or_else(|e| panic!("{} отклонён: {}", raw, e))
@@ -644,15 +647,41 @@ mod tests {
         assert_eq!(res.url().port(), Some(cdn_port), "ответ пришёл не с CDN");
     }
 
+    /// Answers every request on one accepted socket until the client closes it.
+    ///
+    /// A redirect chain reuses its connection, so handling one request per
+    /// accepted socket forces `reqwest` to reconnect between every hop. Ten
+    /// reconnects through a loopback listener while six hundred other tests run
+    /// is enough to make this test time out sometimes, which is a property of
+    /// the test rather than of the code.
+    fn serve_one_connection(
+        listener: std::net::TcpListener,
+        served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reply: impl Fn() -> String + Send + 'static,
+    ) {
+        let Ok((mut sock, _)) = listener.accept() else { return };
+        loop {
+            let mut buf = [0u8; 1024];
+            let Ok(read) = sock.read(&mut buf) else { return };
+            if read == 0 {
+                return;
+            }
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let response = reply();
+            if sock.write_all(response.as_bytes()).is_err() || sock.flush().is_err() {
+                return;
+            }
+        }
+    }
+
     /// A chain of allowed hosts is followed, and the length is still bounded.
     ///
     /// The policy checks every hop, so a legitimate CDN that redirects a few
     /// times must keep working — otherwise every cover behind a redirect chain
-    /// becomes a placeholder. The bound is `reqwest`'s own ten, and this pins
-    /// that the custom policy did not remove it by counting differently.
+    /// becomes a placeholder. The bound is [`MAX_REDIRECTS`], and the loop test
+    /// below is where that is pinned.
     #[tokio::test]
     async fn a_chain_of_allowed_hops_is_followed() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         const HOPS: usize = 8;
@@ -663,23 +692,15 @@ mod tests {
             .collect();
         let ports: Vec<u16> = listeners.iter().map(|l| l.local_addr().unwrap().port()).collect();
         for (i, listener) in listeners.into_iter().enumerate() {
-            let next = if i + 1 < ports.len() {
-                Some(ports[i + 1])
-            } else {
-                None
-            };
+            let next = if i + 1 < ports.len() { Some(ports[i + 1]) } else { None };
             std::thread::spawn(move || {
-                let Ok((mut sock, _)) = listener.accept() else { return };
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf);
-                let response = match next {
+                serve_one_connection(listener, Arc::new(AtomicUsize::new(0)), move || match next {
                     Some(p) => format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/x.png\r\nContent-Length: 0\r\n\r\n",
                         p
                     ),
                     None => "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\n\r\nIMAGE".to_string(),
-                };
-                let _ = sock.write_all(response.as_bytes());
+                });
             });
         }
 
@@ -700,7 +721,6 @@ mod tests {
     /// One hop too many, and the chain stops rather than running forever.
     #[tokio::test]
     async fn a_redirect_loop_of_allowed_hosts_stops_at_the_limit() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         // A host that redirects to itself: an infinite chain made entirely of
@@ -708,25 +728,18 @@ mod tests {
         // hop passes the host rule, so only the budget can stop it.
         let server = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = server.local_addr().unwrap().port();
-        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
         let counter = served.clone();
+        let location = format!("http://127.0.0.1:{}/again.png", port);
         std::thread::spawn(move || {
-            // Far more accepts than the budget allows, so a chain that ran away
-            // would be caught by the server running dry rather than hanging the
-            // test — and the assertion below would say so.
-            for _ in 0..(MAX_REDIRECTS * 4) {
-                let Ok((mut sock, _)) = server.accept() else { break };
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf);
-                let _ = sock.write_all(
-                    format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/again.png\r\nContent-Length: 0\r\n\r\n",
-                        port
-                    )
-                    .as_bytes(),
-                );
-            }
+            // Far more hops than the budget allows, so a chain that ran away
+            // would be caught here rather than hanging the test.
+            serve_one_connection(server, counter, move || {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\n\r\n",
+                    location
+                )
+            });
         });
 
         let client = build_client(&[format!("127.0.0.1:{}", port)], CHAIN_TIMEOUT).expect("client");

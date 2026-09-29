@@ -290,38 +290,75 @@ fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-/// Turns user input into an FTS5 MATCH expression: every whitespace-separated
-/// token becomes a quoted prefix term, all required. `unicode61` folds case
-/// across scripts, which is what makes `АТАКА` match `Атака` — the thing plain
-/// `LIKE` could never do.
+/// Turns user input into an FTS5 MATCH expression.
+///
+/// Two shapes, and the distinction is the whole point. A bare word becomes a
+/// prefix term — `"tita"*`, so `титан` finds `титаны` — and a run inside double
+/// quotes becomes a phrase, matched as written. The quote branch used to be an
+/// empty block with a comment saying it kept the inner words together; it did
+/// not, so a reader who typed `"attack on titan"` got three independent prefix
+/// terms and every document that happened to contain all three words.
+///
+/// Only letters, digits and `_` survive into an expression, from either source.
+/// FTS5's own syntax — `*`, `^`, `NEAR`, parentheses, `-` — and every SQL
+/// metacharacter are separators, so nothing a caller sends can change the shape
+/// of the MATCH string, let alone the query around it. `fts_expr_cannot_be_broken_out_of`
+/// is what holds that down.
 pub fn fts_expr(input: &str) -> Option<String> {
     let mut terms: Vec<String> = Vec::new();
-    let mut cur = String::new();
+    let mut word = String::new();
+    // `None` outside a quoted run. Inside one, punctuation and spaces collapse
+    // into the single gap a phrase is allowed to have.
+    let mut phrase: Option<String> = None;
+
     for ch in input.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            cur.push(ch);
-        } else {
-            if !cur.is_empty() {
-                terms.push(std::mem::take(&mut cur));
+        if ch == '"' {
+            // Read "was it open" *before* taking it: taking the phrase leaves
+            // `None`, and a second quote would then be taken for an opening one,
+            // so a quoted run could never be closed and every quoted search came
+            // back empty.
+            let was_open = phrase.is_some();
+            if let Some(p) = phrase.take() {
+                if !p.is_empty() {
+                    terms.push(format!("\"{}\"", p));
+                }
             }
-            if ch == '"' {
-                // A quoted phrase: keep the inner words as one prefix term.
+            if !word.is_empty() {
+                terms.push(format!("\"{}\"*", std::mem::take(&mut word)));
+            }
+            phrase = if was_open { None } else { Some(String::new()) };
+            continue;
+        }
+        let word_char = ch.is_alphanumeric() || ch == '_';
+        match phrase.as_mut() {
+            Some(p) if word_char => p.push(ch),
+            // Any run of separators inside a phrase is one gap: two would make
+            // the phrase impossible to match, which reads as "search is broken"
+            // rather than as "no results".
+            Some(p) if !p.is_empty() && !p.ends_with(' ') => p.push(' '),
+            Some(_) => {}
+            None if word_char => word.push(ch),
+            None => {
+                if !word.is_empty() {
+                    terms.push(format!("\"{}\"*", std::mem::take(&mut word)));
+                }
             }
         }
     }
-    if !cur.is_empty() {
-        terms.push(cur);
+    if let Some(p) = phrase {
+        // An unterminated quote is still a phrase; the reader asked for one and
+        // getting the bag-of-words answer back is what they were trying to avoid.
+        if !p.is_empty() {
+            terms.push(format!("\"{}\"", p));
+        }
+    }
+    if !word.is_empty() {
+        terms.push(format!("\"{}\"*", word));
     }
     if terms.is_empty() {
         return None;
     }
-    Some(
-        terms
-            .iter()
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    )
+    Some(terms.join(" AND "))
 }
 
 // ==================================================================
@@ -850,19 +887,88 @@ mod tests {
 
     #[test]
     fn fts_expr_cannot_be_broken_out_of() {
-        // The expression is interpolated into SQL, so every term has to be
-        // fully quoted: a bare quote or a bare keyword must not survive.
-        for hostile in ["\" OR 1=1 --", "a\"* AND anime_fts MATCH \"b", "^x", "'; DROP TABLE anime; --"] {
+        // The expression is interpolated into SQL, so every term has to be fully
+        // quoted: a bare quote or a bare keyword must not survive, and neither
+        // may the `*` that makes a term a prefix. The shape a term is allowed to
+        // have is therefore exactly `"` + word characters and single gaps + `"`,
+        // optionally followed by one `*` — and that is asserted rather than the
+        // old "starts and ends the same way", which a phrase term does not.
+        for hostile in [
+            "\" OR 1=1 --",
+            "a\"* AND anime_fts MATCH \"b",
+            "^x",
+            "'; DROP TABLE anime; --",
+            "x\"\"\"y",
+            "\"a\" OR \"b\"",
+        ] {
             let e = fts_expr(hostile).unwrap();
             for term in e.split(" AND ") {
+                let body = term
+                    .strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"').or_else(|| t.strip_suffix("\"*")))
+                    .unwrap_or_else(|| panic!("не экранированный терм {:?} в выражении {:?}", term, e));
+                let inner = body.trim_end_matches('*');
                 assert!(
-                    term.starts_with('"') && term.ends_with("\"*"),
-                    "не экранированный терм {:?} в выражении {:?}",
+                    inner
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == ' '),
+                    "в терме {:?} осталось что-то кроме букв и пробелов: {:?}",
                     term,
                     e
                 );
+                assert!(!inner.contains('"'), "внутренняя кавычка в {:?}", term);
+                assert!(
+                    !body.contains('"'),
+                    "терм не закрыт одной парой кавычек: {:?}",
+                    term
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_quoted_run_becomes_one_phrase_rather_than_a_bag_of_words() {
+        // The empty branch this replaces: typing quotes used to give three
+        // independent prefix terms, so any document with all three words
+        // anywhere in it matched.
+        assert_eq!(
+            fts_expr("\"attack on titan\"").as_deref(),
+            Some("\"attack on titan\"")
+        );
+        // A phrase is matched as written, so it is not a prefix term.
+        assert!(!fts_expr("\"attack on titan\"").unwrap().contains('*'));
+    }
+
+    #[test]
+    fn a_phrase_mixes_with_bare_words() {
+        assert_eq!(
+            fts_expr("\"shingeki no kyojin\" 2020").as_deref(),
+            Some("\"shingeki no kyojin\" AND \"2020\"*")
+        );
+        assert_eq!(
+            fts_expr("2020 \"shingeki no kyojin\"").as_deref(),
+            Some("\"2020\"* AND \"shingeki no kyojin\"")
+        );
+    }
+
+    #[test]
+    fn an_unterminated_quote_is_still_a_phrase() {
+        // The reader asked for a phrase; answering with the bag of words is the
+        // thing they were trying to avoid.
+        assert_eq!(fts_expr("\"attack on titan").as_deref(), Some("\"attack on titan\""));
+        // And an empty one contributes nothing rather than an empty phrase.
+        assert_eq!(fts_expr("\"\"").as_deref(), None);
+        assert_eq!(fts_expr("a \"\" b").as_deref(), Some("\"a\"* AND \"b\"*"));
+    }
+
+    #[test]
+    fn punctuation_inside_a_phrase_collapses_into_one_gap() {
+        // Two gaps would make the phrase never match, which reads as "search is
+        // broken" rather than as "no results".
+        assert_eq!(
+            fts_expr("\"attack,  on   titan\"").as_deref(),
+            Some("\"attack on titan\"")
+        );
     }
 
     #[test]
