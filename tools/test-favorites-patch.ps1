@@ -105,18 +105,27 @@ try {
 Check "an out-of-range score is rejected" $true $rejected
 
 # And the read path agrees with what was written.
-$rows = Invoke-RestMethod -Uri "$BaseUrl/api/favorites?limit=10" -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 30
-$row = @($rows) | Where-Object { $_.uid -eq $uid } | Select-Object -First 1
+#
+# The envelope matters here. `GET /api/favorites` answers with the same
+# `Paged` the catalogue does -- `{ items: [...], total: ... }` -- because both
+# screens are drawn by one piece of code that reads `items` and `total`. This
+# script was still indexing the answer as a bare array, so `$_ .uid` was
+# undefined on every row and the three checks below compared `$null` against the
+# values it had just written.
+$page = Invoke-RestMethod -Uri "$BaseUrl/api/favorites?limit=10" -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 30
+$row = @($page.items) | Where-Object { $_.uid -eq $uid } | Select-Object -First 1
+Check "the list endpoint answers with an envelope" $true ($null -ne $page.items)
 Check "the list endpoint agrees on the score" 6 $row.library.score
 Check "the list endpoint agrees on the status" "watching" $row.library.status
 Check "the list endpoint agrees on the star" $true $row.library.is_favorite
+Check "the row carries the catalogue fields too" $true ($null -ne $row.title)
 
 # ---------------------------------------------------------------- teardown
 
 Invoke-WebRequest -Uri "$BaseUrl/api/favorites/$([uri]::EscapeDataString($uid))" `
     -Method Delete -Headers @{ Authorization = "Bearer $token" } -UseBasicParsing -TimeoutSec 30 | Out-Null
 $after = Invoke-RestMethod -Uri "$BaseUrl/api/favorites?limit=10" -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 30
-Check "the entry is gone after delete" 0 (@($after) | Where-Object { $_.uid -eq $uid }).Count
+Check "the entry is gone after delete" 0 (@($after.items) | Where-Object { $_.uid -eq $uid }).Count
 
 Write-Host ""
 if ($script:failures -gt 0) {

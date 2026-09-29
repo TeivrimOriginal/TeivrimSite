@@ -219,9 +219,83 @@ mod tests {
     }
 }
 
-/// The frontend is plain JS with no build step and no type checker, so the two
+/// The PowerShell tools and the contracts they are tested against.
+///
+/// These scripts are not run by `cargo test` — PowerShell cannot be a test
+/// dependency of a Rust crate without adding one — so what is checked here is
+/// the thing that *broke*: the signing test slices its subject out of the
+/// upload script by two text markers, and if either moves the script fails at
+/// run time, on the machine of whoever happens to be cutting a release, with a
+/// message about a file they did not touch.
+mod tools {
+    use std::path::Path;
+
+    fn read(rel: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("не прочитан {}: {}", path.display(), e))
+    }
+
+    fn count(haystack: &str, needle: &str) -> usize {
+        haystack.match_indices(needle).count()
+    }
+
+    /// `test-rustore-signing.ps1` extracts the DER reader out of
+    /// `rustore-upload.ps1` between these two markers and evaluates it.
+    ///
+    /// The extraction is textual, so both markers have to be present exactly
+    /// once and in that order. Renaming the function or moving the section
+    /// comment would otherwise leave the test silently unable to run.
+    #[test]
+    fn the_signing_test_can_still_find_its_subject() {
+        let upload = read("tools/rustore-upload.ps1");
+        let test = read("tools/test-rustore-signing.ps1");
+
+        let start = "function Read-DerLength";
+        let end = "# ------------------------------------------------------------------- HTTP";
+        assert_eq!(count(&upload, start), 1, "маркер начала встречается {} раз", count(&upload, start));
+        assert_eq!(count(&upload, end), 1, "маркер конца встречается {} раз", count(&upload, end));
+        assert!(
+            upload.find(start) < upload.find(end),
+            "блок парсера оказался после маркера конца — вырезается не то"
+        );
+        // The test has to ask for both, or it would throw on the first one it
+        // cannot find and never mention the second.
+        assert!(test.contains(start), "тест ищет другое имя функции");
+        assert!(test.contains(end), "тест ищет другой маркер конца");
+    }
+
+    /// `test-favorites-patch.ps1` checks the watchlist against the API by hand.
+    ///
+    /// It read the answer as a bare array for one release after the endpoint
+    /// became a `Paged` envelope, so every row's `uid` was `undefined` and the
+    /// three read-path checks compared `$null` against values the script had
+    /// just written. The shape itself is pinned in `api::tests`; what is checked
+    /// here is that the script goes on reading the envelope.
+    #[test]
+    fn the_patch_test_reads_the_envelope_and_not_a_bare_array() {
+        let script = read("tools/test-favorites-patch.ps1");
+        assert!(
+            script.contains("$page.items") && script.contains("$after.items"),
+            "скрипт снова читает список как голый массив"
+        );
+        for line in script.lines() {
+            let code = line.split('#').next().unwrap_or("").trim();
+            if code.contains("Where-Object { $_.uid") {
+                assert!(
+                    code.contains(".items"),
+                    "фильтр по uid идёт не по конверту: {}",
+                    line
+                );
+            }
+        }
+    }
+}
+
+/// The frontend is plain JS with no build step and no type checker, so the
 /// contracts it depends on — the i18n tables and the API field names — are
-/// checked from here rather than in a browser.
+/// checked from here rather than in a browser. Its *behaviour* is checked
+/// elsewhere: `src/frontend_suite.rs` runs the scripts in Node.
 mod frontend {
     use std::collections::BTreeSet;
     use std::path::Path;

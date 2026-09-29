@@ -209,7 +209,19 @@ impl Upstream {
     }
 
     /// Blocks the calling thread until the next request may go out. Requests
-    /// are spaced by `min_interval` inside a sliding 60 second window.
+    /// are spaced by `min_interval` inside a *fixed* 60 second window.
+    ///
+    /// Fixed, not sliding, and the difference is worth writing down: the clock
+    /// starts at the first request of a window and resets sixty seconds later
+    /// whatever happened in between, so a caller can send its whole quota at
+    /// the end of one window and the start of the next. The old comment here
+    /// promised a sliding window, which this never was.
+    ///
+    /// It is still the right shape, because AniList's own counter is a fixed
+    /// window — pacing to it means pacing to the thing being measured rather
+    /// than to a stricter version of it. What matters is the minimum gap, and
+    /// that is `min_interval * count` from the start of the window, which is
+    /// what turns a rate into "request n may not go out before n × interval".
     fn wait_turn(&self) {
         if self.min_interval.is_zero() {
             return;

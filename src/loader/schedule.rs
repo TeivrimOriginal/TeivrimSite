@@ -31,11 +31,32 @@ pub enum Tick {
 }
 
 /// The decision the loop makes on every tick, as a pure function.
-pub fn tick(a_pass_is_running: bool) -> Tick {
-    if a_pass_is_running {
-        Tick::Busy
-    } else {
+///
+/// `claimed` is the outcome of *trying* to take the pass flag, not a reading of
+/// it beforehand. That distinction is the point: the loop used to ask
+/// `is_running()`, get `false`, and only then call `try_begin_run()` — and a
+/// manual `/api/sync/start` arriving between the two took the flag, so the tick
+/// had decided to run and then found the pass busy. Harmless, because the
+/// second caller does nothing, but it left the answer to "did this tick start a
+/// pass" spread over two functions with a boolean in between, and only one of
+/// them under test.
+pub fn tick(claimed: bool) -> Tick {
+    if claimed {
         Tick::Run
+    } else {
+        Tick::Busy
+    }
+}
+
+/// The decision and the claim, in one step.
+///
+/// `Ok` carries the guard, so the flag is held for exactly as long as the pass
+/// runs and no longer — including when the pass panics, because the guard is
+/// dropped on the way out.
+pub fn claim_tick() -> Result<super::RunGuard, Tick> {
+    match try_begin_run() {
+        Some(guard) => Ok(guard),
+        None => Err(tick(false)),
     }
 }
 
@@ -63,16 +84,19 @@ pub fn spawn(ctx: Ctx, interval: Duration) -> bool {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match tick(super::is_running()) {
-                Tick::Busy => {
+            // One step, one answer: the flag is taken here and the pass cannot
+            // start without it, so a manual start arriving at the same moment
+            // makes this tick a no-op instead of a second pass.
+            let guard = match claim_tick() {
+                Ok(guard) => guard,
+                Err(Tick::Busy) => {
                     log_info("[sync] предыдущий проход ещё идёт, этот тик пропущен");
                     continue;
                 }
-                Tick::Run => {}
-            }
-            if let Some(_guard) = try_begin_run() {
-                refresh(&ctx).await;
-            }
+                Err(Tick::Run) => unreachable!("claim_tick отдаёт Run только с гвардом"),
+            };
+            refresh(&ctx).await;
+            drop(guard);
         }
     });
     true
@@ -132,15 +156,45 @@ mod tests {
     // ------------------------------------------------------------ the tick
 
     #[test]
-    fn a_free_loader_runs_on_the_tick() {
-        assert_eq!(tick(false), Tick::Run);
+    fn a_claimed_flag_runs_the_tick() {
+        assert_eq!(tick(true), Tick::Run);
     }
 
     #[test]
-    fn a_busy_loader_misses_the_tick() {
+    fn a_flag_somebody_else_holds_misses_the_tick() {
         // A pass takes longer than a typical interval, so queueing would build
         // a backlog of work that is stale before it starts.
-        assert_eq!(tick(true), Tick::Busy);
+        assert_eq!(tick(false), Tick::Busy);
+    }
+
+    /// The one test that needs the real flag, so it takes it and gives it back
+    /// inside itself — and takes the crate-wide lock every other test that
+    /// touches the flag takes, because the flag is process-wide and the test
+    /// harness is parallel.
+    #[tokio::test]
+    async fn a_tick_claims_the_flag_and_holds_it_for_the_pass() {
+        let _serial = crate::loader::RUN_FLAG_LOCK.lock().await;
+        let guard = claim_tick().expect("свободный флаг должен достаться тику");
+        assert!(crate::loader::is_running(), "гвард не поднял флаг");
+        // While the pass is "running" the next tick is a no-op — this is the
+        // timer and a manual start colliding, and the claim is what settles it.
+        assert!(claim_tick().is_err(), "второй тик всё-таки получил флаг");
+        drop(guard);
+        assert!(!crate::loader::is_running(), "гвард не отпустил флаг");
+        assert!(claim_tick().is_ok(), "после освобождения флаг снова доступен");
+    }
+
+    /// The two-call version this replaced could not be tested at all: whether
+    /// the loop reached `refresh` depended on whether a manual start happened
+    /// to arrive in the window between reading the flag and claiming it, and
+    /// there was no way to make that happen on purpose. `claim_tick` has one
+    /// outcome to test, and it is tested.
+    #[tokio::test]
+    async fn a_busy_pass_turns_the_tick_into_a_no_op() {
+        let _serial = crate::loader::RUN_FLAG_LOCK.lock().await;
+        let _held = try_begin_run().expect("флаг занят другим проходом");
+        assert_eq!(claim_tick().err(), Some(Tick::Busy));
+        assert!(crate::loader::is_running(), "пропущенный тик не должен снимать чужой флаг");
     }
 
     #[test]
