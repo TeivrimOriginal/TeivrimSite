@@ -1,10 +1,16 @@
 //! Wire types for the JSON API.
 //!
-//! Field names are camelCase and deliberately explicit. The v1 detail endpoint
+//! Field names are snake_case and deliberately explicit. The v1 detail endpoint
 //! returned a raw `SELECT *`, which meant the client had to know that a column
 //! called `genres_json` held parsed JSON — and the frontend looked for
 //! `genres`, so every list on the detail page silently rendered empty. A
 //! hand-written struct makes the contract something a compiler checks.
+//!
+//! The spelling is the one thing here that is *not* free, and there are two
+//! clients: the web frontend uses these names as they are, and the Android app
+//! converts from its camelCase Kotlin properties with
+//! `JsonNamingStrategy.SnakeCase`. Both are checked from `src/guard.rs`, so
+//! changing a field name here without changing a client fails the build.
 
 use serde::{Deserialize, Serialize};
 

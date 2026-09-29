@@ -21,13 +21,37 @@ src/
   http/          middleware, CORS, статика
   loader/        фоновые загрузчики данных
   sources/       адаптеры источников
-frontend/        статический фронтенд (без сборщика)
+frontend/        статический фронтенд (без сборщика); frontend/tests/ — его тесты
 android/         Android-обёртка
 tools/           PowerShell-скрипты: иконки, keystore, RuStore
 ```
 
-## Верификация (единственный источник правды)
+## Тесты фронтенда
 
+`frontend/` исполняется, а не читается. Набор лежит в `frontend/tests/`: своя
+среда (DOM, `fetch` из таблицы теста, свои часы) и 111 тестов на `app.js`,
+`catalog.js`, `detail.js`. Запускается из `cargo test` модулем
+`src/frontend_suite.rs`.
+
+- `frontend/tests/run.mjs` — единственная точка входа.
+- Node ищется так: `TEIVRIM_NODE`, затем `.tools/node-*` вверх по дереву, затем
+  `PATH`. **Отсутствие Node — падение, а не пропуск:** зелёная сборка должна
+  означать, что JS действительно выполнялся.
+- Зависимость крейта при этом не появляется — Node это рантайм для тестов
+  фронтенда, а не зависимость `Cargo.toml`.
+- `frontend/tests/` недостижим по HTTP: `static_files::resolve` отклоняет любой
+  `..`, а catch-all маршрута нет. Это проверяет тест
+  `the_suite_lives_where_the_static_handler_cannot_reach_it`.
+- Правила проекта распространяются и сюда: запрещены `eslint-disable` и
+  удаление теста, чтобы набор позеленел.
+
+Контракт Android проверяется отдельно, `src/android_contract.rs`: имена полей в
+`Models.kt` (camelCase + `JsonNamingStrategy.SnakeCase`) против имён, которые
+реально сериализует сервер, в обе стороны. Проверка сама себя проверяет:
+разобранные множества сверяются с исходником, а некомпарентный
+`@Serializable data class` роняет тест.
+
+## Верификация (единственный источник правды)
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\PROJECT_FOLDER\AUTOPILOT\verify.ps1 -Project TeivrimSite
 ```

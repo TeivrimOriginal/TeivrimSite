@@ -7,9 +7,13 @@
 #![recursion_limit = "512"]
 
 mod api;
+#[cfg(test)]
+mod android_contract;
 mod config;
 mod db;
 mod error;
+#[cfg(test)]
+mod frontend_suite;
 #[cfg(test)]
 mod guard;
 mod http;

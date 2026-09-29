@@ -202,16 +202,20 @@ mod tests {
         assert!(!seen.is_empty(), "ни одного expect() — список ALLOWED_EXPECTS устарел");
     }
 
-    /// The exemption above is only sound while this file really is compiled
+    /// The exemptions above are only sound while these files really are compiled
     /// away outside tests, so the claim is checked rather than assumed.
     #[test]
     fn this_module_is_test_only() {
         let main = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
             .expect("main.rs");
-        assert!(
-            main.contains("#[cfg(test)]\nmod guard;"),
-            "src/guard.rs обязан быть подключён через #[cfg(test)] mod guard;"
-        );
+        for module in ["guard", "frontend_suite"] {
+            assert!(
+                main.contains(&format!("#[cfg(test)]\nmod {};", module)),
+                "src/{}.rs обязан быть подключён через #[cfg(test)] mod {};",
+                module,
+                module
+            );
+        }
     }
 }
 
