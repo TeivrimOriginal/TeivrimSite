@@ -236,6 +236,18 @@ mod tools {
             .unwrap_or_else(|e| panic!("не прочитан {}: {}", path.display(), e))
     }
 
+    /// Directory entries of a path in the crate, unsorted by the file system
+    /// and sorted here, so a failure names the same two names on every machine.
+    fn entries(rel: &str) -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let mut out: Vec<String> = std::fs::read_dir(&path)
+            .unwrap_or_else(|e| panic!("не прочитана папка {}: {}", path.display(), e))
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
     fn count(haystack: &str, needle: &str) -> usize {
         haystack.match_indices(needle).count()
     }
@@ -288,6 +300,231 @@ mod tools {
                     line
                 );
             }
+        }
+    }
+
+    // ------------------------------------------------------- make-icons.ps1
+
+    /// Splits a call's arguments on the commas that separate them.
+    ///
+    /// A comma inside `(`, `[` or `{`, or inside a string, belongs to the
+    /// expression rather than to the argument list, so depth has to be tracked;
+    /// otherwise `$g.DrawLine($pen, ($cx - $half), $top)` would count four
+    /// arguments where there are three. Quoted strings are treated as opaque,
+    /// which is enough here: the calls being counted are arithmetic, and a
+    /// doubled quote inside one would only make the count higher, which fails
+    /// the test rather than hiding anything.
+    fn arg_count(inner: &str) -> usize {
+        if inner.trim().is_empty() {
+            return 0;
+        }
+        let (mut depth, mut commas, mut quote) = (0i32, 0usize, None);
+        for ch in inner.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => commas += 1,
+                    _ => {}
+                },
+            }
+        }
+        commas + 1
+    }
+
+    /// The calls the icon script makes on its `GraphicsPath` that add geometry,
+    /// as `(name, arguments, line)`.
+    ///
+    /// `$shape.Dispose()` is the only other call and is not one of them: a
+    /// wrong argument count on `Dispose` wastes nothing, while a wrong one on
+    /// `AddArc` drops a corner off the icon and writes the file anyway. Only
+    /// the geometry builders are collected, and a builder that is not in
+    /// [`known_arities`] is reported rather than passed over, so "not checked"
+    /// and "checked and fine" cannot look the same.
+    fn shape_calls(script: &str) -> Vec<(String, String, usize)> {
+        let mut out = Vec::new();
+        for (n, line) in script.lines().enumerate() {
+            let code = line.split('#').next().unwrap_or("");
+            let Some(at) = code.find("$shape.") else { continue };
+            let rest = &code[at + "$shape.".len()..];
+            let Some(open) = rest.find('(') else { continue };
+            let name = rest[..open].to_string();
+            if !(name.starts_with("Add") || name == "CloseFigure") {
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in rest[open..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                out.push((name, rest[open + 1..close].to_string(), n + 1));
+            }
+        }
+        out
+    }
+
+    /// The arities `System.Drawing.Drawing2D.GraphicsPath` really declares.
+    ///
+    /// Read off the type by reflection rather than from documentation, so this
+    /// is the table a call actually binds against on the machine that runs the
+    /// script. Both the float and the integer overloads share an arity here,
+    /// because PowerShell converts silently and the count is what decides
+    /// whether anything binds at all.
+    fn known_arities(method: &str) -> Option<&'static [usize]> {
+        Some(match method {
+            "AddArc" => &[3, 6],
+            "AddEllipse" => &[1, 4],
+            "AddLine" => &[2, 4],
+            "AddRectangle" => &[1],
+            "AddPolygon" => &[1],
+            "AddBezier" => &[4, 8],
+            "CloseFigure" => &[0],
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn every_shape_call_in_the_icon_script_binds_to_an_overload_that_exists() {
+        let script = read("tools/make-icons.ps1");
+        let calls = shape_calls(&script);
+        assert!(calls.len() >= 5, "разбор не нашёл вызовов: {} штук", calls.len());
+
+        for (name, args, line) in &calls {
+            let arities = match known_arities(name) {
+                Some(a) => a,
+                None => panic!("tools/make-icons.ps1:{}: {} — нет в таблице сверки", line, name),
+            };
+            let n = arg_count(args);
+            assert!(
+                arities.contains(&n),
+                "tools/make-icons.ps1:{}: {}(...) передаёт {} аргументов, а у {} их {:?}\n    {}",
+                line,
+                name,
+                n,
+                name,
+                arities,
+                args
+            );
+        }
+    }
+
+    #[test]
+    fn the_four_corners_are_four_arcs_in_order_around_the_square() {
+        // A shape builder that silently drops one of these is not a crash, it
+        // is an icon with a chamfered corner. Pinning the start angles is what
+        // makes that a diff rather than something nobody sees.
+        let script = read("tools/make-icons.ps1");
+        let arcs: Vec<String> = shape_calls(&script)
+            .into_iter()
+            .filter(|(n, _, _)| n == "AddArc")
+            .map(|(_, a, _)| a)
+            .collect();
+        assert_eq!(
+            arcs.len(),
+            4,
+            "у скруглённого квадрата четыре угла:\n  {}",
+            arcs.join("\n  ")
+        );
+
+        for (args, start) in arcs.iter().zip(["180", "270", "0", "90"]) {
+            assert!(
+                args.ends_with(&format!(", {}, 90", start)),
+                "дуга должна начинаться с {} и идти на 90: {}",
+                start,
+                args
+            );
+        }
+    }
+
+    #[test]
+    fn the_icon_script_stops_on_a_failed_method_call() {
+        // Under the default preference a .NET method that cannot bind its
+        // arguments raises a *statement* error: the script writes the PNG with
+        // whatever the shape happens to be, prints the size, and exits 0. The
+        // only symptom is the icon, so this line is what turns it into a
+        // failure with the call site attached.
+        let script = read("tools/make-icons.ps1");
+        assert!(
+            script.contains("$ErrorActionPreference = 'Stop'"),
+            "make-icons.ps1 не прерывается на ошибке метода — битая иконка пишется молча"
+        );
+    }
+
+    #[test]
+    fn the_icon_script_covers_every_committed_icon() {
+        // The launcher icons are per-density directories a build step reads by
+        // name, and the web ones are referenced from the manifest. A density
+        // added to the table but not to the tree, or a bitmap directory left
+        // behind, both mean an icon nobody regenerates.
+        //
+        // `mipmap-anydpi-v26` is the one directory that is not in the table and
+        // is not supposed to be: it holds the adaptive-icon XML, not a bitmap,
+        // and GDI+ has nothing to draw for it. So the comparison is over the
+        // directories that actually carry a launcher bitmap.
+        let script = read("tools/make-icons.ps1");
+
+        let declared: Vec<String> = script
+            .lines()
+            .skip_while(|l| !l.contains("$densities = [ordered]@{"))
+            .skip(1)
+            .take_while(|l| !l.contains("}"))
+            .filter_map(|l| l.split('"').nth(1).map(|s| s.to_string()))
+            .collect();
+        assert!(!declared.is_empty(), "таблица плотностей не разобрана");
+
+        let mut on_disk: Vec<String> = entries("android/app/src/main/res")
+            .into_iter()
+            .filter(|e| e.starts_with("mipmap-"))
+            .filter(|d| {
+                entries(&format!("android/app/src/main/res/{}", d)).contains(&"ic_launcher.png".to_string())
+            })
+            .collect();
+        on_disk.sort();
+        let mut expected: Vec<String> = declared.iter().map(|d| format!("mipmap-{}", d)).collect();
+        expected.sort();
+        assert_eq!(on_disk, expected, "плотности в скрипте и в android/ разошлись");
+
+        // The table is written smallest first so the log reads in the order the
+        // sizes go, and the sizes are the part that has to be right: a density
+        // copied with its neighbour's number ships a blurry launcher icon that
+        // nothing at build time can see.
+        let sizes: Vec<i32> = script
+            .lines()
+            .skip_while(|l| !l.contains("$densities = [ordered]@{"))
+            .skip(1)
+            .take_while(|l| !l.contains("}"))
+            .filter_map(|l| l.split('=').nth(1))
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        assert_eq!(sizes.len(), declared.len(), "размеры плотностей не разобраны");
+        for pair in sizes.windows(2) {
+            assert!(pair[0] < pair[1], "плотности идут не по возрастанию: {:?}", sizes);
+        }
+
+        for name in ["icon-192.png", "icon-512.png", "icon-1024.png", "icon-maskable-512.png"] {
+            assert!(entries("frontend/static").contains(&name.to_string()), "нет {}", name);
+            assert!(
+                script.contains(&format!("\"{}\"", name)),
+                "{} лежит в репозитории, но скрипт его не рисует",
+                name
+            );
         }
     }
 }

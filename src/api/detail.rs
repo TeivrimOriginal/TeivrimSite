@@ -826,6 +826,46 @@ mod tests {
         assert_eq!(v[0].positions, Some(vec!["Director".to_string(), "Story".to_string()]));
     }
 
+    /// The producer and licensor columns went through this parser for a year
+    /// and a half before anything was ever written into them, so the round trip
+    /// is the only version of this that cannot be satisfied by a fixture on
+    /// each side that happens to agree.
+    #[test]
+    fn the_credits_the_kitsu_loader_stores_come_back_out_of_the_detail_parser() {
+        let c = conn();
+        upsert_with_credits(&c, "producer", "J.C.Staff");
+        upsert_with_credits(&c, "licensor", "Funimation");
+
+        let d = load_detail(&c, "ks:9001", false, None).expect("detail");
+        assert_eq!(d.producers.len(), 1);
+        assert_eq!(d.producers[0].name, "J.C.Staff");
+        assert_eq!(d.licensors.len(), 1);
+        assert_eq!(d.licensors[0].name, "Funimation");
+        // Neither section borrows the other's column, and the studio role
+        // lands in neither.
+        assert!(d.studios.is_empty());
+    }
+
+    /// Drives the real Kitsu loader, so the blob under test is the one the
+    /// loader writes rather than a hand-made stand-in for it.
+    fn upsert_with_credits(c: &Connection, role: &str, name: &str) {
+        let res = crate::sources::kitsu::Resource {
+            id: "9001".to_string(),
+            attributes: crate::sources::kitsu::Anime::default(),
+            relationships: crate::sources::kitsu::Relationships::default(),
+        };
+        crate::loader::kitsu::store_for_test(
+            c,
+            &res,
+            &crate::sources::kitsu::ExternalIds::default(),
+            &[crate::sources::kitsu::Production {
+                name: name.to_string(),
+                role: role.to_string(),
+            }],
+        )
+        .expect("kitsu upsert");
+    }
+
     #[test]
     fn a_broken_people_blob_is_an_empty_section_and_not_an_error() {
         // `kitsu_cast` writes these itself, so a bad value means a row was

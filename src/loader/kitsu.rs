@@ -1,6 +1,7 @@
 use super::Ctx;
 use crate::db;
 use crate::error::{log_error, log_info, log_warn, now_ts};
+use crate::models::NamedRef;
 use crate::sources::kitsu::{self, Anime, ExternalIds};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use std::time::Instant;
@@ -45,7 +46,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let mut saved = 0i64;
 
         while page <= MAX_PAGES {
-            let (res, ids, meta_total) =
+            let (res, ids, productions, meta_total) =
                 match kitsu::fetch_page(&ctx.sources.kitsu, page, per_page, sort).await {
                     Ok(v) => v,
                     Err(e) => {
@@ -82,8 +83,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             };
 
             let mut touched: Vec<String> = Vec::with_capacity(res.data.len());
-            for (res, ext) in res.data.iter().zip(ids.iter()) {
-                match with_conn(&ctx, |c| upsert(c, res, ext)) {
+            for ((res, ext), prods) in res.data.iter().zip(ids.iter()).zip(productions.iter()) {
+                match with_conn(&ctx, |c| upsert(c, res, ext, prods)) {
                     Ok(()) => {
                         saved += 1;
                         touched.push(target_uid_for(res, ext));
@@ -245,7 +246,12 @@ fn target_uid_for(res: &kitsu::Resource<Anime>, ext: &ExternalIds) -> String {
     }
 }
 
-fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) -> Result<(), rusqlite::Error> {
+fn upsert(
+    conn: &Connection,
+    res: &kitsu::Resource<Anime>,
+    ext: &ExternalIds,
+    productions: &[kitsu::Production],
+) -> Result<(), rusqlite::Error> {
     let kitsu_id: i64 = res
         .id
         .parse()
@@ -309,6 +315,9 @@ fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) ->
     let (sy, sm, sd) = split_iso(a.start_date.as_deref());
     let (ey, em, ed) = split_iso(a.end_date.as_deref());
 
+    let producers_json = named_by_role(productions, "producer");
+    let licensors_json = named_by_role(productions, "licensor");
+
     // Named parameters, for the same reason as the AniList upsert: a
     // positional list is easy to miscount when a column is added.
     conn.execute(
@@ -322,6 +331,7 @@ fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) ->
             score, score_source, popularity, favourites, rating_count,
             cover_small, cover_medium, cover_large, banner,
             trailer_id, trailer_site, classifications_json,
+            producers_json, licensors_json,
             created_at, updated_at, kitsu_synced_at
         ) VALUES (
             :uid, :anilist_id, :kitsu_id, :mal_id,
@@ -332,9 +342,9 @@ fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) ->
             :score, :score_source, :popularity, :favourites, :rating_count,
             :cover_small, :cover_medium, :cover_large, :banner,
             :trailer_id, 'youtube', :classifications_json,
+            :producers_json, :licensors_json,
             :now, :now, :now
-        )
-        ON CONFLICT(uid) DO UPDATE SET
+        ) ON CONFLICT(uid) DO UPDATE SET
             anilist_id  = COALESCE(excluded.anilist_id, anime.anilist_id),
             kitsu_id    = COALESCE(excluded.kitsu_id, anime.kitsu_id),
             mal_id      = COALESCE(excluded.mal_id, anime.mal_id),
@@ -371,6 +381,12 @@ fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) ->
             trailer_id    = COALESCE(anime.trailer_id, excluded.trailer_id),
             trailer_site  = COALESCE(anime.trailer_site, excluded.trailer_site),
             classifications_json = COALESCE(excluded.classifications_json, anime.classifications_json),
+            -- Kitsu is the only writer of these two, and a title it has no
+            -- credit for is missing data rather than an empty answer, so a
+            -- pass that comes back with nothing leaves the last good list
+            -- alone instead of blanking a section that had content.
+            producers_json = COALESCE(excluded.producers_json, anime.producers_json),
+            licensors_json = COALESCE(excluded.licensors_json, anime.licensors_json),
             updated_at    = excluded.updated_at,
             kitsu_synced_at = excluded.kitsu_synced_at
         "#,
@@ -410,12 +426,56 @@ fn upsert(conn: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) ->
                         .or_else(|| a.poster_image.original.clone()),
             ":trailer_id": a.youtube_video_id,
             ":classifications_json": classification,
+            ":producers_json": producers_json,
+            ":licensors_json": licensors_json,
             ":now": now_ts()
         },
     )?;
 
     apply_genre_ru(conn)?;
     Ok(())
+}
+
+/// `upsert` under a name `api::detail` can reach, so the credit round trip runs
+/// through the real writer instead of a hand-made stand-in for the blob it
+/// writes. Two fixtures that each agree with the other is the failure mode
+/// this whole area has already produced once.
+#[cfg(test)]
+pub fn store_for_test(
+    c: &Connection,
+    res: &kitsu::Resource<Anime>,
+    ext: &ExternalIds,
+    productions: &[kitsu::Production],
+) -> Result<(), rusqlite::Error> {
+    upsert(c, res, ext, productions)
+}
+
+/// One credit role as the detail page reads it: a list of `NamedRef`.
+///
+/// Kitsu's third role is `studio`, and it is deliberately not written anywhere
+/// here: `studios_json` belongs to AniList, which is the only source that says
+/// which of its studios is the *animation* studio (`isAnimationStudio`) and
+/// which is only a credited production house.
+///
+/// `None` for an empty list, not `Some("[]")`. A blank section and a section
+/// that says "Kitsu lists nobody" look the same to the reader, and the column
+/// is written under `COALESCE` precisely so that a later pass with no credit
+/// for a title cannot erase a list an earlier pass did find.
+fn named_by_role(productions: &[kitsu::Production], role: &str) -> Option<String> {
+    let refs: Vec<NamedRef> = productions
+        .iter()
+        .filter(|p| p.role == role)
+        .map(|p| NamedRef {
+            name: p.name.trim().to_string(),
+            name_ru: None,
+            is_main: None,
+        })
+        .filter(|r| !r.name.is_empty())
+        .collect();
+    if refs.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&refs).ok()
 }
 
 /// Kitsu vocabulary > AniList vocabulary, so a single `format` filter works
@@ -572,6 +632,12 @@ mod tests {
 
     // ---------------------------------------------------------- identity
 
+    /// `upsert` with no company credits, which is what most of these tests are
+    /// about. The credits have their own tests below.
+    fn store(c: &Connection, res: &kitsu::Resource<Anime>, ext: &ExternalIds) -> Result<(), rusqlite::Error> {
+        store_for_test(c, res, ext, &[])
+    }
+
     #[test]
     fn a_row_with_an_anilist_mapping_joins_the_anilist_row() {
         let ext = ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() };
@@ -591,7 +657,7 @@ mod tests {
         let c = conn();
         insert_anime(&c, "al:16498", Some("Shingeki no Kyojin"));
         let ext = ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() };
-        upsert(&c, &resource("12"), &ext).unwrap();
+        store(&c, &resource("12"), &ext).unwrap();
 
         let n: i64 = c.query_row("SELECT COUNT(*) FROM anime", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "присоединение не должно создавать вторую строку");
@@ -608,7 +674,7 @@ mod tests {
             [],
         )
         .unwrap();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM anime", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         assert_eq!(get_i64(&c, "al:16498", "rating_count"), Some(500_000));
@@ -617,7 +683,7 @@ mod tests {
     #[test]
     fn a_kitsu_only_title_lands_under_a_kitsu_uid() {
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         let uid: String = c
             .query_row("SELECT uid FROM anime WHERE kitsu_id = 12", [], |r| r.get(0))
             .unwrap();
@@ -629,7 +695,7 @@ mod tests {
         let c = conn();
         let mut r = resource("not-a-number");
         r.id = "abc".into();
-        let err = upsert(&c, &r, &ExternalIds::default());
+        let err = store(&c, &r, &ExternalIds::default());
         assert!(err.is_err());
         let n: i64 = c.query_row("SELECT COUNT(*) FROM anime", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
@@ -640,7 +706,7 @@ mod tests {
     #[test]
     fn stores_the_kitsu_fields_under_our_own_column_names() {
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         assert_eq!(get_str(&c, "ks:12", "title_romaji").as_deref(), Some("Cowboy Bebop"));
         assert_eq!(get_str(&c, "ks:12", "title_english").as_deref(), Some("Cowboy Bebop"));
         assert_eq!(
@@ -661,7 +727,7 @@ mod tests {
         // Kitsu reports "82.27" and AniList reports 84 on the same scale, so
         // the value is rounded but not multiplied by ten.
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         assert_eq!(get_i64(&c, "ks:12", "score"), Some(82));
         assert_eq!(get_str(&c, "ks:12", "score_source").as_deref(), Some("kitsu"));
     }
@@ -673,14 +739,14 @@ mod tests {
         let c = conn();
         let mut r = resource("12");
         r.attributes.average_rating = Some("н/д".into());
-        upsert(&c, &r, &ExternalIds::default()).unwrap();
+        store(&c, &r, &ExternalIds::default()).unwrap();
         assert_eq!(get_i64(&c, "ks:12", "score"), None);
         assert_eq!(get_str(&c, "ks:12", "score_source"), None);
 
         let mut r2 = resource("13");
         r2.id = "13".into();
         r2.attributes.average_rating = None;
-        upsert(&c, &r2, &ExternalIds::default()).unwrap();
+        store(&c, &r2, &ExternalIds::default()).unwrap();
         assert_eq!(get_i64(&c, "ks:13", "score"), None);
         assert_eq!(get_str(&c, "ks:13", "score_source"), None);
     }
@@ -688,7 +754,7 @@ mod tests {
     #[test]
     fn the_synopsis_is_stored_as_plain_text() {
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         assert_eq!(get_str(&c, "ks:12", "description").as_deref(), Some("A bounty hunter crew."));
     }
 
@@ -698,21 +764,21 @@ mod tests {
         let mut r = resource("12");
         r.attributes.cover_image = None;
         r.attributes.poster_image.original = Some("o.jpg".into());
-        upsert(&c, &r, &ExternalIds::default()).unwrap();
+        store(&c, &r, &ExternalIds::default()).unwrap();
         assert_eq!(get_str(&c, "ks:12", "banner").as_deref(), Some("o.jpg"));
     }
 
     #[test]
     fn the_banner_prefers_the_cover_when_there_is_one() {
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         assert_eq!(get_str(&c, "ks:12", "banner").as_deref(), Some("cover.jpg"));
     }
 
     #[test]
     fn the_age_rating_classification_is_stored_as_json() {
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         let raw = get_str(&c, "ks:12", "classifications_json").unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["ageRating"], json!("R17+"));
@@ -723,13 +789,13 @@ mod tests {
         let c = conn();
         let mut r = resource("12");
         r.attributes.nsfw = Some(true);
-        upsert(&c, &r, &ExternalIds::default()).unwrap();
+        store(&c, &r, &ExternalIds::default()).unwrap();
         assert_eq!(get_i64(&c, "ks:12", "is_adult"), Some(1));
 
         let mut r2 = resource("13");
         r2.id = "13".into();
         r2.attributes.nsfw = None;
-        upsert(&c, &r2, &ExternalIds::default()).unwrap();
+        store(&c, &r2, &ExternalIds::default()).unwrap();
         // Kitsu not saying is not the same as saying "not adult", but the
         // column is NOT NULL DEFAULT 0, so the row has to land as 0.
         assert_eq!(get_i64(&c, "ks:13", "is_adult"), Some(0));
@@ -740,7 +806,7 @@ mod tests {
         let c = conn();
         let mut r = resource("12");
         r.attributes.titles.pt_br = Some("Cowboy Bebop (PT)".into());
-        upsert(&c, &r, &ExternalIds::default()).unwrap();
+        store(&c, &r, &ExternalIds::default()).unwrap();
         let raw = get_str(&c, "ks:12", "alt_titles").unwrap();
         let v: Vec<String> = serde_json::from_str(&raw).unwrap();
         assert!(v.contains(&"カウボーイビバップ".to_string()));
@@ -752,7 +818,7 @@ mod tests {
         // AniList's naming is hand-curated, so a Kitsu duplicate must enrich
         // the row rather than rename it.
         let c = conn();
-        upsert(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
+        store(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
             .unwrap();
         c.execute(
             "UPDATE anime SET title_romaji = 'Shingeki no Kyojin', score = 90, score_source = 'anilist'
@@ -761,7 +827,7 @@ mod tests {
         )
         .unwrap();
 
-        upsert(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
+        store(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
             .unwrap();
         assert_eq!(get_str(&c, "al:16498", "title_romaji").as_deref(), Some("Shingeki no Kyojin"));
         assert_eq!(get_i64(&c, "al:16498", "score"), Some(90));
@@ -776,7 +842,7 @@ mod tests {
             [],
         )
         .unwrap();
-        upsert(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
+        store(&c, &resource("12"), &ExternalIds { anilist_id: Some(16498), ..ExternalIds::default() })
             .unwrap();
         assert_eq!(get_i64(&c, "al:16498", "rating_count"), Some(500_000));
         assert_eq!(get_i64(&c, "al:16498", "favourites"), Some(20_000));
@@ -853,7 +919,7 @@ mod tests {
             { "attributes": { "name": "Sci-Fi", "slug": "sci-fi" } }
         ]});
         store_kitsu_genres(&c, &v).unwrap();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
 
         let ru: Vec<String> = {
             let mut stmt = c.prepare("SELECT name_ru FROM genres ORDER BY slug").unwrap();
@@ -872,10 +938,105 @@ mod tests {
         store_kitsu_genres(&c, &v).unwrap();
         c.execute("UPDATE genres SET name_ru = 'Боевик (Shikimori)' WHERE slug = 'action'", [])
             .unwrap();
-        upsert(&c, &resource("12"), &ExternalIds::default()).unwrap();
+        store(&c, &resource("12"), &ExternalIds::default()).unwrap();
         let ru: String = c
             .query_row("SELECT name_ru FROM genres WHERE slug = 'action'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ru, "Боевик (Shikimori)");
+    }
+
+    // ------------------------------------------------------------ credits
+
+    fn credit(name: &str, role: &str) -> kitsu::Production {
+        kitsu::Production { name: name.to_string(), role: role.to_string() }
+    }
+
+    /// The column as it was written, read back without help from the model —
+    /// the reader is exercised end to end in `api::detail`, where a wrong shape
+    /// would show up as an empty section rather than as a wrong name here.
+    fn names_of(c: &Connection, col: &str) -> Vec<String> {
+        let sql = format!("SELECT {} FROM anime WHERE uid = 'ks:12'", col);
+        let raw: Option<String> = c.query_row(&sql, [], |r| r.get(0)).unwrap();
+        let Some(raw) = raw else { return Vec::new() };
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        parsed
+            .iter()
+            .map(|v| v["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_two_credit_columns_are_filled_from_kitsu_roles() {
+        // Both columns existed in the schema, in the model, in the projection
+        // and in the interface, and no loader had ever written either one —
+        // so the two sections rendered empty for every title in the catalogue.
+        let c = conn();
+        upsert(
+            &c,
+            &resource("12"),
+            &ExternalIds::default(),
+            &[
+                credit("J.C.Staff", "producer"),
+                credit("Bandai Visual", "licensor"),
+                credit("Funimation", "licensor"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(names_of(&c, "producers_json"), vec!["J.C.Staff".to_string()]);
+        assert_eq!(
+            names_of(&c, "licensors_json"),
+            vec!["Bandai Visual".to_string(), "Funimation".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_studio_credit_goes_nowhere() {
+        // `studios_json` belongs to AniList, which is the only source that can
+        // say which of its studios is the animation studio.
+        let c = conn();
+        upsert(
+            &c,
+            &resource("12"),
+            &ExternalIds::default(),
+            &[credit("Kyoto Animation", "studio"), credit("Kadokawa", "producer")],
+        )
+        .unwrap();
+
+        assert_eq!(names_of(&c, "producers_json"), vec!["Kadokawa".to_string()]);
+        assert!(names_of(&c, "licensors_json").is_empty());
+        let studios: Option<String> = c
+            .query_row("SELECT studios_json FROM anime WHERE uid = 'ks:12'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(studios, None, "Kitsu не пишет в чужую колонку");
+    }
+
+    #[test]
+    fn a_title_with_no_credit_leaves_the_columns_null_and_keeps_the_last_good_list() {
+        let c = conn();
+        upsert(&c, &resource("12"), &ExternalIds::default(), &[credit("J.C.Staff", "producer")]).unwrap();
+        assert_eq!(names_of(&c, "producers_json"), vec!["J.C.Staff".to_string()]);
+
+        // A later pass where Kitsu lists nothing: NULL rather than `[]`, so the
+        // `COALESCE` keeps what was found instead of blanking the section.
+        upsert(&c, &resource("12"), &ExternalIds::default(), &[]).unwrap();
+        assert_eq!(
+            names_of(&c, "producers_json"),
+            vec!["J.C.Staff".to_string()],
+            "пустой кредит затёр найденный ранее"
+        );
+    }
+
+    #[test]
+    fn a_credit_with_a_blank_name_is_not_stored_as_an_empty_row() {
+        let c = conn();
+        upsert(
+            &c,
+            &resource("12"),
+            &ExternalIds::default(),
+            &[credit("   ", "producer"), credit("J.C.Staff", "producer")],
+        )
+        .unwrap();
+        assert_eq!(names_of(&c, "producers_json"), vec!["J.C.Staff".to_string()]);
     }
 }

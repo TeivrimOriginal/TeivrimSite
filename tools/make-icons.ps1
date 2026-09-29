@@ -9,6 +9,15 @@ param(
     [string]$AndroidDir = "android\app\src\main\res"
 )
 
+# A .NET method that cannot bind its arguments throws a *statement* error, not a
+# script one: under the default preference the script carries straight on to the
+# next line, the shape is left with three corners instead of four, the PNG is
+# written anyway, and the script exits 0 with nothing on stderr. The only way to
+# notice is to look at the icon. Stop makes that a failure with the call site on
+# it. The tests in src/guard.rs pin the argument counts so the failure is not
+# needed to find it in the first place.
+$ErrorActionPreference = 'Stop'
+
 Add-Type -AssemblyName System.Drawing
 
 function New-Icon {
