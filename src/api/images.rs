@@ -197,49 +197,113 @@ fn parse_and_authorize(raw: &str) -> ApiResult<String> {
     Ok(decoded)
 }
 
-/// Whether a redirect may be followed, on the same terms as [`ALLOWED_HOSTS`].
+/// The authority of a URL the way the client will use it: host plus the port
+/// when one is spelled out.
 ///
-/// Split out of the client builder so the rule can be tested against a real
-/// local server instead of only being read.
-fn redirect_allowed(url: &reqwest::Url, extra: &[String]) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    match url.host_str() {
-        // `Url` lower-cases an ASCII host itself, but the list is written in
-        // lower case and an IDN host arrives punycoded, so compare as stored.
-        Some(h) => ALLOWED_HOSTS.contains(&h) || extra.iter().any(|e| e == h),
-        None => false,
-    }
+/// `Url::host_str()` leaves the port off, so a whitelist written as
+/// `127.0.0.1:8080` never matches a comparison against it — which is how this
+/// function came to refuse every hop, including the legitimate ones. And
+/// `reqwest` normalises away a port that is the default for the scheme, so
+/// `https://s4.anilist.co:443/x` and `https://s4.anilist.co/x` are the same
+/// string here.
+fn authority(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{}:{}", host, port),
+        None => host.to_string(),
+    })
 }
 
+/// The cap on redirect hops.
+///
+/// `reqwest` applies ten when it is left to its own `Policy::limit`, and
+/// **stops applying any limit at all** to a `Policy::custom` — the closure is
+/// handed every hop and is expected to count. The first version of this policy
+/// did not, so a host that redirects to itself was followed forever until the
+/// connection ran out. Ten matches what the default policy would have done.
+const MAX_REDIRECTS: usize = 10;
+
+/// What to do about one hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirect {
+    /// Allowed, and there is budget left.
+    Follow,
+    /// Off the allow-list, or not `http(s)`.
+    Refused,
+    /// Allowed, but [`MAX_REDIRECTS`] have already been followed.
+    TooMany,
+}
+
+/// The whole decision for one hop, as a pure function.
+///
+/// One function on purpose. The two halves — is this host allowed, and are there
+/// hops left — are both needed before the answer is known, and deciding them in
+/// two places is how the count went missing the first time.
+pub fn decide(url: &reqwest::Url, hops_so_far: usize, extra: &[String]) -> Redirect {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Redirect::Refused;
+    }
+    let Some(a) = authority(url) else { return Redirect::Refused };
+    if !ALLOWED_HOSTS.contains(&a.as_str()) && !extra.contains(&a) {
+        return Redirect::Refused;
+    }
+    if hops_so_far >= MAX_REDIRECTS {
+        return Redirect::TooMany;
+    }
+    Redirect::Follow
+}
+
+/// How long one image fetch may take in production.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Generous enough for ten one-at-a-time hops through a single-threaded loopback
+/// server while six hundred other tests are running. See [`build_client`].
+///
+/// Test-only, and named as such so the dead-code lint in a release build is
+/// expected rather than a surprise.
+#[cfg(test)]
+const CHAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn client() -> ApiResult<reqwest::Client> {
-    build_client(&[])
+    build_client(&[], FETCH_TIMEOUT)
 }
 
 /// `extra` widens the allow-list for the redirect rule only, and exists so a
-/// test can point the client at a loopback server. Production passes nothing.
-fn build_client(extra: &[String]) -> ApiResult<reqwest::Client> {
-    use std::time::Duration as D;
+/// test can point the client at a loopback server. Entries are `host:port`,
+/// because that is what [`authority`] compares. Production passes nothing.
+///
+/// `timeout` is a parameter because the redirect tests walk a chain of
+/// one-request-at-a-time round trips through a single-threaded server, and
+/// under a fully parallel test run the production twelve seconds is not always
+/// enough for ten of them. Making it explicit is cheaper than a test that fails
+/// once in twenty runs.
+fn build_client(extra: &[String], timeout: Duration) -> ApiResult<reqwest::Client> {
     let extra = extra.to_vec();
     reqwest::Client::builder()
-        .timeout(D::from_secs(12))
-        .connect_timeout(D::from_secs(5))
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(5))
         .user_agent("anime-db/2.0 (+https://github.com/TeivrimOriginal/TeivrimSite)")
-        // The allow-list is only worth anything if it holds for every hop.
-        // `reqwest` follows up to ten redirects by default, so an allowed CDN
-        // answering `302 Location: http://169.254.169.254/…` would walk the
-        // request straight out of the list — the same bypass as a crafted
-        // `u=`, only with a cooperating server in the middle.
+        // The allow-list is only worth anything if it holds for every hop, and
+        // the hop count is only worth anything if something keeps it. The
+        // default policy would have done both; a custom one has to.
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if redirect_allowed(attempt.url(), &extra) {
-                attempt.follow()
-            } else {
-                log_warn(&format!(
-                    "[img] редирект на неразрешённый хост отклонён: {}",
-                    attempt.url()
-                ));
-                attempt.stop()
+            match decide(attempt.url(), attempt.previous().len(), &extra) {
+                Redirect::Follow => attempt.follow(),
+                Redirect::Refused => {
+                    log_warn(&format!(
+                        "[img] редирект на неразрешённый хост отклонён: {}",
+                        attempt.url()
+                    ));
+                    attempt.stop()
+                }
+                Redirect::TooMany => {
+                    log_warn(&format!(
+                        "[img] больше {} редиректов подряд, цепочка прервана: {}",
+                        MAX_REDIRECTS,
+                        attempt.url()
+                    ));
+                    attempt.stop()
+                }
             }
         }))
         .build()
@@ -474,7 +538,7 @@ mod tests {
             "https://s4.anilist.co.evil.example/x.jpg",
         ] {
             let url = reqwest::Url::parse(target).expect(target);
-            assert!(!redirect_allowed(&url, &[]), "{} не должен быть разрешён", target);
+            assert_eq!(decide(&url, 0, &[]), Redirect::Refused, "{} не должен быть разрешён", target);
         }
     }
 
@@ -487,8 +551,52 @@ mod tests {
             "https://media.kitsu.app/media/x.jpg",
         ] {
             let url = reqwest::Url::parse(target).expect(target);
-            assert!(redirect_allowed(&url, &[]), "{} должен быть разрешён", target);
+            assert_eq!(decide(&url, 0, &[]), Redirect::Follow, "{} должен быть разрешён", target);
         }
+    }
+
+    #[test]
+    fn the_hop_budget_runs_out_and_the_host_does_not_get_a_second_look() {
+        // The two answers are separate on purpose: "off the list" is a mistake
+        // worth logging as one, and "we have had enough" is not. But an allowed
+        // host cannot buy extra hops by being allowed.
+        let url = reqwest::Url::parse("https://s4.anilist.co/cover.jpg").expect("url");
+        assert_eq!(decide(&url, MAX_REDIRECTS - 1, &[]), Redirect::Follow);
+        assert_eq!(decide(&url, MAX_REDIRECTS, &[]), Redirect::TooMany);
+        assert_eq!(decide(&url, MAX_REDIRECTS + 5, &[]), Redirect::TooMany);
+        // And a host that is not allowed is refused whatever the budget says.
+        let bad = reqwest::Url::parse("https://evil.example/x.jpg").expect("url");
+        assert_eq!(decide(&bad, 0, &[]), Redirect::Refused);
+        assert_eq!(decide(&bad, 99, &[]), Redirect::Refused);
+    }
+
+    #[test]
+    fn a_default_port_is_the_same_address_and_a_strange_one_is_not() {
+        // `reqwest` drops a port that is the default for the scheme, so the
+        // common spelling has to keep matching; an explicit non-default port on
+        // a listed host has to stop, which is the stricter of the two and the
+        // one the list is able to live with.
+        for target in [
+            "https://media.kitsu.app:443/x.jpg",
+            "http://s4.anilist.co:80/x.jpg",
+        ] {
+            let url = reqwest::Url::parse(target).expect(target);
+            assert_eq!(decide(&url, 0, &[]), Redirect::Follow, "{} должен быть разрешён", target);
+        }
+        let odd = reqwest::Url::parse("https://s4.anilist.co:8443/x.jpg").expect("url");
+        assert_eq!(decide(&odd, 0, &[]), Redirect::Refused, "нестандартный порт на разрешённом хосте");
+    }
+
+    #[test]
+    fn an_extra_entry_names_a_host_and_a_port_together() {
+        // A whitelist of bare hosts would let any port on them through, and a
+        // whitelist of `host:port` compared against `host_str()` matches nothing
+        // at all — which is what this rule got wrong first.
+        let url = reqwest::Url::parse("http://127.0.0.1:8080/x.png").expect("url");
+        assert_eq!(decide(&url, 0, &[]), Redirect::Refused, "loopback разрешён без записи");
+        assert_eq!(decide(&url, 0, &["127.0.0.1".to_string()]), Redirect::Refused, "запись без порта");
+        assert_eq!(decide(&url, 0, &["127.0.0.1:8080".to_string()]), Redirect::Follow);
+        assert_eq!(decide(&url, 0, &["127.0.0.1:9090".to_string()]), Redirect::Refused, "чужой порт");
     }
 
     /// End to end: a server on the allow-list redirects to a server that is
@@ -524,7 +632,7 @@ mod tests {
             }
         });
 
-        let client = build_client(&[format!("127.0.0.1:{}", cdn_port)]).expect("client");
+        let client = build_client(&[format!("127.0.0.1:{}", cdn_port)], FETCH_TIMEOUT).expect("client");
         let res = client
             .get(format!("http://127.0.0.1:{}/cover.png", cdn_port))
             .send()
@@ -534,6 +642,106 @@ mod tests {
         // Stopped at the redirect: the 302 itself, not the image behind it.
         assert_eq!(res.status().as_u16(), 302, "редирект был пройден");
         assert_eq!(res.url().port(), Some(cdn_port), "ответ пришёл не с CDN");
+    }
+
+    /// A chain of allowed hosts is followed, and the length is still bounded.
+    ///
+    /// The policy checks every hop, so a legitimate CDN that redirects a few
+    /// times must keep working — otherwise every cover behind a redirect chain
+    /// becomes a placeholder. The bound is `reqwest`'s own ten, and this pins
+    /// that the custom policy did not remove it by counting differently.
+    #[tokio::test]
+    async fn a_chain_of_allowed_hops_is_followed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        const HOPS: usize = 8;
+        // Bind them all first: a handler has to know the address of the *next*
+        // hop, and that is not known until every port exists.
+        let listeners: Vec<TcpListener> = (0..HOPS)
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let ports: Vec<u16> = listeners.iter().map(|l| l.local_addr().unwrap().port()).collect();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let next = if i + 1 < ports.len() {
+                Some(ports[i + 1])
+            } else {
+                None
+            };
+            std::thread::spawn(move || {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let response = match next {
+                    Some(p) => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/x.png\r\nContent-Length: 0\r\n\r\n",
+                        p
+                    ),
+                    None => "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\n\r\nIMAGE".to_string(),
+                };
+                let _ = sock.write_all(response.as_bytes());
+            });
+        }
+
+        let client = build_client(
+            &ports.iter().map(|p| format!("127.0.0.1:{}", p)).collect::<Vec<String>>(),
+            CHAIN_TIMEOUT,
+        )
+        .expect("client");
+        let res = client
+            .get(format!("http://127.0.0.1:{}/start.png", ports[0]))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(res.status().as_u16(), 200, "цепочка разрешённых хопов не пройдена");
+        assert_eq!(res.text().await.unwrap(), "IMAGE");
+    }
+
+    /// One hop too many, and the chain stops rather than running forever.
+    #[tokio::test]
+    async fn a_redirect_loop_of_allowed_hosts_stops_at_the_limit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // A host that redirects to itself: an infinite chain made entirely of
+        // allowed hops, which is the shape a misconfigured CDN produces. Every
+        // hop passes the host rule, so only the budget can stop it.
+        let server = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = server.local_addr().unwrap().port();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = served.clone();
+        std::thread::spawn(move || {
+            // Far more accepts than the budget allows, so a chain that ran away
+            // would be caught by the server running dry rather than hanging the
+            // test — and the assertion below would say so.
+            for _ in 0..(MAX_REDIRECTS * 4) {
+                let Ok((mut sock, _)) = server.accept() else { break };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/again.png\r\nContent-Length: 0\r\n\r\n",
+                        port
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+
+        let client = build_client(&[format!("127.0.0.1:{}", port)], CHAIN_TIMEOUT).expect("client");
+        // The point is that this returns at all: without a limit it would keep
+        // asking forever.
+        let res = client
+            .get(format!("http://127.0.0.1:{}/start.png", port))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(res.status().as_u16(), 302, "редирект был пройден до конца");
+        // Exactly the budget, and no more: `Policy::custom` replaced a policy
+        // that used to cap the chain, and this is what puts the cap back.
+        let hops = served.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hops, MAX_REDIRECTS, "хопов: {}", hops);
     }
 
     // ---------------------------------------------------------- the cache

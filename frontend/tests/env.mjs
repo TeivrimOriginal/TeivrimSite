@@ -94,7 +94,8 @@ function matches(el, selector) {
     return el.tagName === s.toUpperCase();
 }
 
-class El {
+/** Exported so a test can build one without going through `document`. */
+export class El {
     constructor(tag) {
         this.tagName = String(tag || 'div').toUpperCase();
         this.attributes = Object.create(null);

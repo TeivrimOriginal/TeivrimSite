@@ -31,7 +31,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Below this the harness has been gutted and the green would mean nothing.
-const MIN_JS_TESTS: usize = 60;
+///
+/// The suite is 144 tests today. The floor is well under that on purpose: it is
+/// there to catch a suite that stopped running, not to notice every test that
+/// was added, and a floor at the exact current number would make an ordinary
+/// deletion look like a sabotage.
+const MIN_JS_TESTS: usize = 100;
 
 /// Every place a Node might be, relative to a directory worth looking from.
 fn candidates(from: &Path) -> Vec<PathBuf> {
@@ -243,7 +248,17 @@ mod tests {
     #[test]
     fn the_suite_lives_where_the_static_handler_cannot_reach_it() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let suites = ["run.mjs", "env.mjs", "app.test.mjs", "catalog.test.mjs", "detail.test.mjs"];
+        // The environment's own tests are first on purpose: they are what the
+        // other hundred are standing on, and a harness that quietly stops
+        // finding nodes would make all of them agree on nothing.
+        let suites = [
+            "run.mjs",
+            "env.mjs",
+            "env.test.mjs",
+            "app.test.mjs",
+            "catalog.test.mjs",
+            "detail.test.mjs",
+        ];
         for name in suites {
             assert!(
                 root.join("frontend").join("tests").join(name).is_file(),
@@ -276,7 +291,6 @@ mod tests {
         const { assert!(MIN_JS_TESTS > 50) };
         assert_eq!(reported_passes(""), 0);
     }
-
     fn failures_with_detail(tap: &str, extra: &str) -> String {
         let mut out = String::new();
         for block in tap.split("\n\n") {
