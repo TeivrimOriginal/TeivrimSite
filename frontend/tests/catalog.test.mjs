@@ -386,6 +386,86 @@ test('the filter sheet offers the genres the api listed', async () => {
     assert.deepEqual(options, ['', 'action']);
 });
 
+test('a filter that is in use keeps its control when the facet list is empty', async () => {
+    // A database that has not filled the facet column in yet used to take the
+    // control off the screen while the filter kept being sent — an active
+    // filter the reader could not see and not clear from the sheet.
+    const env = createEnv({ url: 'https://x.test/?format=MOVIE&season=autumn' });
+    env.log
+        .on('/api/filters', { body: { formats: [], statuses: [], seasons: [], countries: [], year_min: null, year_max: null } })
+        .on('/api/genres', { body: { genres: [] } })
+        .on('/api/anime', catalogue(3))
+        .on('/api/favorites', watchlist(3));
+    env.load('static/app.js');
+    env.load('static/catalog.js');
+    await env.settle();
+
+    const format = env.node('#f-format');
+    assert.ok(format, 'контроль формата исчез вместе с фасетом');
+    assert.deepEqual(format.children.map((o) => o.value), ['', 'MOVIE']);
+    assert.equal(format.value, 'MOVIE', 'текущее значение не показано');
+    // The genre is the one control that can still be removed from the sheet.
+    assert.ok(env.node('#f-season'), 'контроль сезона исчез вместе с фасетом');
+    assert.deepEqual(env.node('#f-season').children.map((o) => o.value), ['', 'autumn']);
+    // A control nobody is filtering by is still omitted, so the sheet is not
+    // padded with five empty dropdowns.
+    assert.equal(env.node('#f-country').children.length, 0, 'пустой фасет без фильтра добавлен в лист');
+});
+
+test('an empty facet is still dropped when nothing is filtered by it', async () => {
+    const env = createEnv({ url: 'https://x.test/' });
+    env.log
+        .on('/api/filters', { body: { formats: [], statuses: ['FINISHED'], seasons: [], countries: [], year_min: null, year_max: null } })
+        .on('/api/genres', { body: { genres: [] } })
+        .on('/api/anime', catalogue(1))
+        .on('/api/favorites', watchlist(1));
+    env.load('static/app.js');
+    env.load('static/catalog.js');
+    await env.settle();
+    assert.equal(env.node('#f-format').children.length, 0);
+    assert.equal(env.node('#f-genre').children.length, 0);
+    // The one facet that did answer still gets its control.
+    assert.equal(env.node('#f-status').children.length, 2);
+});
+
+test('a season facet is labelled in the reader language', async () => {
+    const env = await open({ total: 1 });
+    assert.deepEqual(env.node('#f-season').children.map((o) => textOf(o)), ['Сбросить', 'Зима', 'Лето']);
+});
+
+test('the filter sheet translates the airing statuses instead of listing enums', async () => {
+    // The values still go on the wire as the sources spell them, because that is
+    // what the API filters on; only the label is a human string. The first option
+    // is the "any" one every select starts with.
+    const env = await open({ total: 1 });
+    const options = env.node('#f-status').children;
+    assert.deepEqual(options.map((o) => o.value), ['', 'FINISHED', 'RELEASING']);
+    assert.deepEqual(options.map((o) => textOf(o)), ['Сбросить', 'Завершено', 'Выпускается']);
+});
+
+test('the status chip is named after the state, not after the enum', async () => {
+    const env = await open({ search: '?status=FINISHED', total: 5 });
+    const target = chips(env).find((c) => textOf(c).startsWith('Завершено'));
+    assert.ok(
+        target,
+        'чипа статуса нет: ' + JSON.stringify(chips(env).map(textOf).filter((t) => t.includes('×'))),
+    );
+    target.fire('click');
+    await env.settle();
+    assert.equal(new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams.get('status'), null);
+});
+
+test('an unknown status in a link still shows a removable chip', async () => {
+    // A source that adds a state must not leave a filter the reader cannot take
+    // off.
+    const env = await open({ search: '?status=SEASON_FINAL', total: 5 });
+    const target = chips(env).find((c) => textOf(c).startsWith('SEASON_FINAL'));
+    assert.ok(target, 'чип неизвестного статуса не показан');
+    target.fire('click');
+    await env.settle();
+    assert.equal(new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams.get('status'), null);
+});
+
 test('the year range is one chip, and clearing it drops both ends', async () => {
     const env = await open({ search: '?year_from=2010&year_to=2015', total: 5 });
     const target = chips(env).find((c) => textOf(c).includes('2010'));

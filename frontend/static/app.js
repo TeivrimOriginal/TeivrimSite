@@ -568,6 +568,35 @@
         return I18n.lang === 'ru' ? entry.ru : entry.en;
     }
 
+    /**
+     * Airing status as the *sources* spell it, and the only place it is written
+     * down.
+     *
+     * This is a different vocabulary from `STATUS_LABELS`: those are the buckets
+     * of a watchlist, these are the states a title is in. They live together
+     * because both are controlled lists that a reader sees, and both used to
+     * have their problem — the detail page translated them in a private map and
+     * the catalogue chip showed whatever came out of the database, so the same
+     * title read "Завершено" in one place and "FINISHED" in another. A value
+     * nobody has a translation for is shown as it arrived, because a source that
+     * invents a seventh state should still be legible.
+     */
+    const SOURCE_STATUS = {
+        FINISHED: { ru: 'Завершено', en: 'Finished' },
+        RELEASING: { ru: 'Выпускается', en: 'Airing' },
+        NOT_YET_RELEASED: { ru: 'Ещё не вышел', en: 'Not yet released' },
+        HIATUS: { ru: 'Приостановлено', en: 'On hiatus' },
+        CANCELLED: { ru: 'Отменено', en: 'Cancelled' },
+        PLANNED: { ru: 'Запланировано', en: 'Planned' },
+    };
+
+    function sourceStatusLabel(value) {
+        if (!value) return '';
+        const entry = SOURCE_STATUS[value];
+        if (!entry) return value;
+        return I18n.lang === 'ru' ? entry.ru : entry.en;
+    }
+
     function seasonLabel(season) {
         if (!season) return '';
         const key = 'season_' + String(season).toLowerCase();
@@ -584,10 +613,11 @@
     global.App = {
         I18n, Theme, Api, ApiError, Session,
         $, $$, esc, el, add, toast, attachCover, debounce, coverUrl, clean,
-        statusLabel, seasonLabel, formatDate,
+        statusLabel, seasonLabel, sourceStatusLabel, formatDate,
         // Exposed so the watchlist dropdown is built from this table rather than
         // from a second copy of the same list.
         statusLabels: STATUS_LABELS,
+        sourceStatuses: SOURCE_STATUS,
 
         /**
          * Whether a watchlist bucket is one the API can filter by.

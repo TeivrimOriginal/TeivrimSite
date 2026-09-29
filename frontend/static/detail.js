@@ -336,17 +336,10 @@
     }
 
     function statusLabelForSource(value) {
-        const map = {
-            FINISHED: { ru: 'Завершено', en: 'Finished' },
-            RELEASING: { ru: 'Выпускается', en: 'Airing' },
-            NOT_YET_RELEASED: { ru: 'Ещё не вышел', en: 'Not yet released' },
-            HIATUS: { ru: 'Приостановлено', en: 'On hiatus' },
-            CANCELLED: { ru: 'Отменено', en: 'Cancelled' },
-            PLANNED: { ru: 'Запланировано', en: 'Planned' },
-        };
-        const entry = map[value];
-        if (!entry) return value;
-        return I18n.lang === 'ru' ? entry.ru : entry.en;
+        // The table lives in app.js next to the watchlist statuses: it is the
+        // same kind of controlled list, and keeping a private copy here is how
+        // the catalogue ended up showing the raw enum.
+        return App.sourceStatusLabel(value);
     }
 
     // -------------------------------------------------------------- library

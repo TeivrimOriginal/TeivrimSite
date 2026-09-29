@@ -5,7 +5,7 @@
 (function () {
     'use strict';
 
-    const { I18n, Theme, Api, Session, $, esc, el, toast, attachCover, debounce, coverUrl, statusLabel, seasonLabel, formatDate } = App;
+    const { I18n, Theme, Api, Session, $, esc, el, toast, attachCover, debounce, coverUrl, statusLabel, sourceStatusLabel, seasonLabel, formatDate } = App;
 
     // ---------------------------------------------------------------- state
 
@@ -286,6 +286,27 @@
         return input;
     }
 
+    /**
+     * A facet control that survives an empty facet list.
+     *
+     * The controls used to be built only when the facet had values, so a
+     * database that had not filled the column in yet took the control off the
+     * screen while the filter itself kept being sent — a reader who arrived with
+     * `?format=MOVIE` had an active filter they could not see and not clear from
+     * the sheet. The current value is folded into the list so it is visible, and
+     * the "any" option is still there to take it off.
+     *
+     * `label` is applied to every value, the remembered one included: a season
+     * that is no longer in the facets is still `Зима` and not `winter`.
+     */
+    function facetField(labelKey, id, values, value, label, onChange) {
+        const list = values.map((v) => ({ value: v, label: label(v) }));
+        if (value && !list.some((o) => o.value === value)) {
+            list.push({ value, label: label(value) });
+        }
+        return selectField(labelKey, id, list, value, onChange);
+    }
+
     function buildFilters() {
         const body = $('#sheet-body');
         body.innerHTML = '';
@@ -293,29 +314,40 @@
         body.appendChild(selectField('sort', 'f-sort', SORTS.map((s) => ({ value: s[0], label: I18n.t(s[1]) })), state.sort,
             (v) => { state.sort = v || 'popularity'; applyFast(); }));
 
-        if (facets.formats.length) {
-            body.appendChild(selectField('format', 'f-format', facets.formats.map((f) => ({ value: f, label: f })), state.format,
-                (v) => { state.format = v; }));
+        if (facets.formats.length || state.format) {
+            body.appendChild(facetField('format', 'f-format', facets.formats, state.format,
+                (v) => v, (v) => { state.format = v; }));
         }
 
-        if (facets.statuses.length) {
-            body.appendChild(selectField('status', 'f-status', facets.statuses.map((s) => ({ value: s, label: s })), state.status,
-                (v) => { state.status = v; }));
+        if (facets.statuses.length || state.status) {
+            // The database stores the sources' spelling, so the label has to be
+            // translated or the sheet offers a reader "FINISHED" where the
+            // detail page of the same title says "Завершено".
+            body.appendChild(facetField('status', 'f-status', facets.statuses, state.status,
+                sourceStatusLabel, (v) => { state.status = v; }));
         }
 
-        if (facets.genres.length) {
-            body.appendChild(selectField('genre', 'f-genre', facets.genres.slice(0, 120).map((g) => ({ value: g.slug, label: g.name })), state.genre,
-                (v) => { state.genre = v; }));
+        if (facets.genres.length || state.genre) {
+            const genreName = (slug) => {
+                const g = facets.genres.find((x) => x.slug === slug);
+                return g ? g.name : slug;
+            };
+            body.appendChild(facetField(
+                'genre', 'f-genre',
+                facets.genres.slice(0, 120).map((g) => g.slug),
+                state.genre, genreName,
+                (v) => { state.genre = v; },
+            ));
         }
 
-        if (facets.countries.length) {
-            body.appendChild(selectField('country', 'f-country', facets.countries.map((c) => ({ value: c, label: c })), state.country,
-                (v) => { state.country = v; }));
+        if (facets.countries.length || state.country) {
+            body.appendChild(facetField('country', 'f-country', facets.countries, state.country,
+                (v) => v, (v) => { state.country = v; }));
         }
 
-        if (facets.seasons.length) {
-            body.appendChild(selectField('season', 'f-season', facets.seasons.map((s) => ({ value: s, label: seasonLabel(s) })), state.season,
-                (v) => { state.season = v; }));
+        if (facets.seasons.length || state.season) {
+            body.appendChild(facetField('season', 'f-season', facets.seasons, state.season,
+                seasonLabel, (v) => { state.season = v; }));
         }
 
         body.appendChild(el('div', { class: 'field' }, [
@@ -417,7 +449,7 @@
 
         [
             ['format', state.format],
-            ['status', state.status],
+            ['status', sourceStatusLabel(state.status)],
             ['genre', genreLabel(state.genre)],
             ['country', state.country],
             ['season', state.season ? seasonLabel(state.season) : ''],

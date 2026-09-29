@@ -396,6 +396,41 @@ test('a season is translated, and an unknown one is shown as it came', () => {
     assert.equal(App.seasonLabel(null), '');
 });
 
+test('every airing status the sources use has a label in both languages', () => {
+    // The list the sources actually use. A state with no translation is shown
+    // as the raw enum, which is what the catalogue chip used to do for all of
+    // them while the detail page said "Завершено" for the same title.
+    const known = ['FINISHED', 'RELEASING', 'NOT_YET_RELEASED', 'HIATUS', 'CANCELLED', 'PLANNED'];
+    for (const lang of ['ru', 'en']) {
+        const { App } = booted({ lang });
+        assert.deepEqual(Object.keys(App.sourceStatuses), known, lang);
+        for (const state of known) {
+            const label = App.sourceStatusLabel(state);
+            assert.equal(typeof label, 'string');
+            assert.notEqual(label, state, `${state} не переведён (${lang})`);
+            assert.notEqual(label.length, 0);
+        }
+    }
+});
+
+test('an airing status nobody has a translation for is shown as it came', () => {
+    // A source that invents a seventh state should still be legible rather than
+    // becoming a blank chip.
+    const { App } = booted({ lang: 'ru' });
+    assert.equal(App.sourceStatusLabel('SEASON_FINAL'), 'SEASON_FINAL');
+    assert.equal(App.sourceStatusLabel(''), '');
+    assert.equal(App.sourceStatusLabel(null), '');
+});
+
+test('the airing statuses and the watchlist statuses are two different lists', () => {
+    // Merging them would put "watching" in the filter for a title that has not
+    // started airing.
+    const { App } = booted();
+    const overlap = Object.keys(App.sourceStatuses).filter((k) => k in App.statusLabels);
+    assert.deepEqual(overlap, []);
+    assert.notEqual(App.sourceStatusLabel('watching'), App.statusLabel('watching'));
+});
+
 test('a date is shown in the local dotted form whatever its precision', () => {
     // Three sources, three precisions, one column.
     const { App } = booted();
