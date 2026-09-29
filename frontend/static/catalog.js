@@ -57,6 +57,11 @@
     let listMode = false;
     let requestSeq = 0;
 
+    /// How many cards one request asks for. The catalogue and the watchlist are
+    /// both paged by it, so the offset arithmetic and the "is there more" test
+    /// have to agree; keeping one number is cheaper than keeping them equal.
+    const PAGE_SIZE = 48;
+
     // ----------------------------------------------------------------- url
 
     function readUrl() {
@@ -182,9 +187,14 @@
 
         const seq = ++requestSeq;
         try {
+            // Both branches walk the same `page`, and both answers carry
+            // `has_more`. The watchlist branch used to be hardcoded to page 1
+            // and to set `page = 2` afterwards, so scrolling a list of more
+            // than 48 entries re-requested the first page and appended it again
+            // for as long as the reader kept scrolling.
             const data = listMode
-                ? await loadList(1)
-                : await Api.get('/api/anime', Object.assign({ page: page, per_page: 48 }, state));
+                ? await loadList(page)
+                : await Api.get('/api/anime', Object.assign({ page: page, per_page: PAGE_SIZE }, state));
 
             // A newer request already started; drop this response.
             if (seq !== requestSeq) return;
@@ -210,13 +220,8 @@
             });
             grid.appendChild(frag);
 
-            if (listMode) {
-                page = 2;
-                exhausted = data.items.length < 48;
-            } else {
-                page += 1;
-                exhausted = !data.has_more;
-            }
+            page += 1;
+            exhausted = !data.has_more;
 
             updateCount();
         } catch (e) {
@@ -225,13 +230,19 @@
             renderState('error', 'error_hint', true);
             console.error(e);
         } finally {
-            loading = false;
-            grid.setAttribute('aria-busy', 'false');
+            // Only the newest request owns the flag. Clearing it from a stale
+            // response let the observer below start another page load while
+            // this page's request was still in flight, which is how the same
+            // page ends up in the grid twice.
+            if (seq === requestSeq) {
+                loading = false;
+                grid.setAttribute('aria-busy', 'false');
+            }
         }
     }
 
     async function loadList(pageNo) {
-        const q = { limit: 48, offset: (pageNo - 1) * 48 };
+        const q = { limit: PAGE_SIZE, offset: (pageNo - 1) * PAGE_SIZE };
         // `favorites` is a separate flag on the endpoint, not a status, and
         // `all` means no status filter at all — which is a different thing from
         // filtering on a status named "". Anything else is a status the API
@@ -350,6 +361,22 @@
         body.appendChild(el('div', { class: 'field' }, [trailer]));
     }
 
+    /**
+     * The name of a genre, in the language the sheet was built in.
+     *
+     * The filter state holds the slug because that is what the API filters on,
+     * and the chip used to show the slug as well — so picking «Боевик» in the
+     * sheet produced a chip reading `action`, which is the one thing a filter
+     * chip is supposed to avoid. A slug that is no longer in the facets (a
+     * bookmarked link, a genre that fell below the count) falls back to itself
+     * rather than to an empty chip.
+     */
+    function genreLabel(slug) {
+        if (!slug) return '';
+        const g = facets.genres.find((x) => x.slug === slug);
+        return g ? g.name : slug;
+    }
+
     function activeFilterChips() {
         const bar = $('#filterbar');
         bar.innerHTML = '';
@@ -391,7 +418,7 @@
         [
             ['format', state.format],
             ['status', state.status],
-            ['genre', state.genre],
+            ['genre', genreLabel(state.genre)],
             ['country', state.country],
             ['season', state.season ? seasonLabel(state.season) : ''],
             ['adult', state.adult === 'no' ? I18n.t('adult_safe') : state.adult === 'only' ? I18n.t('adult_only') : ''],
@@ -723,6 +750,11 @@
             ]);
             facets = Object.assign(facets, f, { genres: (g && g.genres) || [] });
             buildFilters();
+            // The chip bar is built before the facets arrive, and a genre chip
+            // is labelled from them. Rebuilding it here is what turns the slug
+            // the reader would have seen on first paint back into the name the
+            // sheet offers.
+            activeFilterChips();
         } catch (e) {
             console.warn('filters unavailable', e);
         }

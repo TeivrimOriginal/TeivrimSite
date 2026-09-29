@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNamingStrategy
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -49,7 +50,25 @@ class ApiClient(
     private val tokenProvider: () -> String?,
     private val onUnauthorized: () -> Unit,
 ) {
+    /**
+     * Decoding.
+     *
+     * `namingStrategy = SnakeCase` is what makes this client work at all, and it
+     * is the one line a whole class of bug rested on. The server serialises
+     * snake_case (`title_romaji`, `is_adult`, `has_more`); the Kotlin properties
+     * are camelCase, because that is what they are called in the code. Without
+     * the strategy kotlinx.serialization looks for `titleRomaji` on the wire,
+     * does not find it, and — because `ignoreUnknownKeys` is on and every field
+     * has a default — quietly returns a default. Nothing crashed: the catalogue
+     * said "found 0", `hasMore` was always false so the list never paged, and
+     * `isAdult` was always false, which drew the 18+ badge off every adult
+     * title.
+     *
+     * The encoding side uses the same strategy for the same reason, so a field
+     * added to a payload cannot be sent under a name the server rejects.
+     */
     private val json = Json {
+        namingStrategy = JsonNamingStrategy.SnakeCase
         ignoreUnknownKeys = true
         coerceInputValues = true
         explicitNulls = false
@@ -64,6 +83,7 @@ class ApiClient(
      * way out would make a cleared score impossible to save.
      */
     private val requestJson = Json {
+        namingStrategy = JsonNamingStrategy.SnakeCase
         encodeDefaults = true
         explicitNulls = true
     }

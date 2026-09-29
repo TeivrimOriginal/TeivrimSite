@@ -138,6 +138,9 @@ data class LoginPayload(
 data class UpsertPayload(
     val uid: String,
     val status: String? = null,
+    // The name strategy in `ApiClient` already produces `is_favorite`; the
+    // explicit name is kept because a request body is the one place where a
+    // silent mismatch is a 400 rather than a default value.
     @kotlinx.serialization.SerialName("is_favorite") val isFavorite: Boolean? = null,
     val score: Int? = null,
     val progress: Int? = null,

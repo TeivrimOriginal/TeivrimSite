@@ -320,6 +320,11 @@ data class FavoritesCounts(
     val planned: Int = 0,
     val completed: Int = 0,
     val dropped: Int = 0,
+    // `paused` was missing here while the screen offered a tab for it, so the
+    // tab read 0 for a list that `total` said had a row in it. The server did
+    // not send the number either; both sides are checked against each other by
+    // `src/android_contract.rs`.
+    val paused: Int = 0,
     val favorites: Int = 0,
     val total: Int = 0,
 )
@@ -364,7 +369,12 @@ data class CatalogFilter(
         if (scoreFrom.isNotBlank()) put("score_from", scoreFrom)
         if (scoreTo.isNotBlank()) put("score_to", scoreTo)
         if (adult.isNotBlank()) put("adult", adult)
-        if (hasRussian.isNotBlank()) put("has_ru", hasRussian)
+        // `has_russian`, not `has_ru`. The server accepts the short name as an
+        // alias — it was kept for bookmarked links from the build that used it —
+        // but the canonical parameter is the one every other client sends, and
+        // relying on an alias in the client that people install is a trap for
+        // whoever removes the alias next.
+        if (hasRussian.isNotBlank()) put("has_russian", hasRussian)
         if (hasTrailer.isNotBlank()) put("has_trailer", hasTrailer)
     }
 
@@ -390,8 +400,11 @@ data class CatalogFilter(
         "year" -> copy(yearFrom = "", yearTo = "")
         "score" -> copy(scoreFrom = "", scoreTo = "")
         "adult" -> copy(adult = "")
-        "has_ru" -> copy(hasRussian = "")
+        "has_russian" -> copy(hasRussian = "")
         "has_trailer" -> copy(hasTrailer = "")
+        // The alias the server still accepts, and the name an older build of
+        // this screen used to put on a chip.
+        "has_ru" -> copy(hasRussian = "")
         else -> this
     }
 }

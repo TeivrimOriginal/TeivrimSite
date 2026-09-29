@@ -152,30 +152,41 @@ pub struct Counts {
     pub planned: i64,
     pub completed: i64,
     pub dropped: i64,
+    /// `paused` is a status the API accepts and both clients offer, so a tab for
+    /// it has to have a number behind it. It used to be missing here: a paused
+    /// row counted towards `total` and towards no bucket at all, and the Android
+    /// app — the only client that reads this endpoint — showed 0 on that tab.
+    pub paused: i64,
     pub favorites: i64,
     pub total: i64,
 }
 
 pub fn counts(conn: &Connection, user_id: i64) -> ApiResult<Counts> {
-    let row: (i64, i64, i64, i64, i64, i64) = conn.query_row(
+    let row: (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT
             COALESCE(SUM(status = 'watching'), 0),
             COALESCE(SUM(status = 'planned'), 0),
             COALESCE(SUM(status = 'completed'), 0),
             COALESCE(SUM(status = 'dropped'), 0),
+            COALESCE(SUM(status = 'paused'), 0),
             COALESCE(SUM(is_favorite = 1), 0),
             COUNT(*)
          FROM favorites WHERE user_id = ?1",
         params![user_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        |r| {
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+            ))
+        },
     )?;
     Ok(Counts {
         watching: row.0,
         planned: row.1,
         completed: row.2,
         dropped: row.3,
-        favorites: row.4,
-        total: row.5,
+        paused: row.4,
+        favorites: row.5,
+        total: row.6,
     })
 }
 
@@ -529,8 +540,31 @@ mod tests {
         assert_eq!(c.planned, 0);
         assert_eq!(c.completed, 1);
         assert_eq!(c.dropped, 0);
+        assert_eq!(c.paused, 0);
         assert_eq!(c.favorites, 1);
         assert_eq!(c.total, 2);
+    }
+
+    /// A bucket the API accepts and the clients offer has to have a count, or
+    /// the tab for it reads 0 while `total` says the row is there.
+    #[test]
+    fn a_paused_row_is_counted_in_its_own_bucket() {
+        let db = test_db();
+        let uid = seed(&db);
+        let mut b = up("al:1");
+        b.status = Some("paused".into());
+        upsert(&db.handle, uid, b).unwrap();
+
+        let c = counts(&db.conn(), uid).unwrap();
+        assert_eq!(c.paused, 1, "пауза учтена только в общем числе");
+        assert_eq!(c.total, 1);
+        let sum: i64 = c.watching + c.planned + c.completed + c.dropped + c.paused;
+        assert_eq!(sum, c.total, "строка не попала ни в одну корзину");
+
+        // And the endpoint that backs the tab really returns it, so the field is
+        // on the wire and not only in the struct.
+        let body = serde_json::to_value(c).unwrap();
+        assert_eq!(body["paused"], 1);
     }
 
     #[test]
@@ -539,7 +573,10 @@ mod tests {
         let db = test_db();
         let uid = seed(&db);
         let c = counts(&db.conn(), uid).unwrap();
-        assert_eq!((c.watching, c.planned, c.completed, c.dropped, c.favorites, c.total), (0, 0, 0, 0, 0, 0));
+        assert_eq!(
+            (c.watching, c.planned, c.completed, c.dropped, c.paused, c.favorites, c.total),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
     }
 
     // --------------------------------------------------------------- list

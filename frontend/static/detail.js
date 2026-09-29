@@ -326,8 +326,11 @@
         rows.push(infoRow('favourites', data.favourites ? data.favourites.toLocaleString() : ''));
         rows.push(infoRow('trending', data.trending ? data.trending.toLocaleString() : ''));
         rows.push(infoRow('age_rating', esc(data.age_rating)));
-        if (data.chapters) rows.push(infoRow('episodes', esc(data.chapters)));
-        if (data.volumes) rows.push(infoRow('episodes', esc(data.volumes)));
+        // Light novels and manga count chapters and volumes, not episodes. The
+        // three used to share one label, so a novel reported its chapter count
+        // as the number of episodes.
+        rows.push(infoRow('chapters', esc(data.chapters)));
+        rows.push(infoRow('volumes', esc(data.volumes)));
 
         return el('table', { class: 'info-table' }, rows.filter(Boolean));
     }
