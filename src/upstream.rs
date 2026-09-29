@@ -35,7 +35,7 @@ pub enum Freshness {
 /// Upper bounds on the cache.
 ///
 /// The cache exists to stop two small documents being re-requested once per
-/// pass, so it is sized for exactly that and refuses anything larger rather
+/// pass, so it is sized for exactly that and stays inside both bounds rather
 /// than growing: a catalogue page would fit in the entry count and blow the
 /// byte bound, and the byte bound is the one that matters.
 const CACHE_MAX_ENTRIES: usize = 32;
@@ -48,8 +48,18 @@ pub struct CacheStats {
     pub bytes: usize,
     pub hits: u64,
     pub misses: u64,
-    /// Answers that were correct but too large to keep.
+    /// Answers that were correct but could not be kept, because evicting
+    /// everything else still would not leave room.
     pub refused: u64,
+}
+
+/// One stored answer, with what it costs and when it was last wanted.
+struct Entry {
+    value: Value,
+    size: usize,
+    /// Monotonic counter, not a clock: it has to be cheap and it has to order
+    /// two lookups that happen in the same millisecond.
+    used: u64,
 }
 
 /// Reuse of reference answers, keyed by URL.
@@ -58,8 +68,9 @@ pub struct CacheStats {
 /// amount of code and does not turn the second lookup into a scan.
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<String, Value>,
+    entries: HashMap<String, Entry>,
     bytes: usize,
+    clock: u64,
     hits: u64,
     misses: u64,
     refused: u64,
@@ -67,13 +78,15 @@ struct Cache {
 
 impl Cache {
     fn get(&mut self, url: &str) -> Option<Value> {
-        match self.entries.get(url) {
+        let now = self.tick();
+        match self.entries.get_mut(url) {
             // Cloned on the way out: the cache is read on every pass and a
             // caller that mutates a `Value` it was handed would poison it for
             // the next one. It is two reference documents a day.
-            Some(v) => {
+            Some(entry) => {
+                entry.used = now;
                 self.hits += 1;
-                Some(v.clone())
+                Some(entry.value.clone())
             }
             None => {
                 self.misses += 1;
@@ -82,16 +95,50 @@ impl Cache {
         }
     }
 
-    fn put(&mut self, url: &str, value: Value) {
+    /// Stores an answer, making room first. Returns whether it was kept.
+    ///
+    /// Room is made by dropping the least recently *used* entries, not by
+    /// refusing. Refusing is what this used to do once the entry count was
+    /// reached, and it made the cache worse than no cache at all: a reference
+    /// document that arrived late was then re-requested on every pass for the
+    /// rest of the process, which is the one thing the cache was added to stop.
+    fn put(&mut self, url: &str, value: Value) -> bool {
         let size = value.to_string().len();
-        if size > CACHE_MAX_BYTES || self.entries.len() >= CACHE_MAX_ENTRIES {
-            // Not an error: the caller asked for reuse, not for storage, and a
-            // document this large was never reference data to begin with.
+        if size > CACHE_MAX_BYTES {
+            // Evicting the whole cache still would not make room, so this one
+            // is not reference data however the caller asked for it.
             self.refused += 1;
-            return;
+            return false;
+        }
+        let used = self.tick();
+        // Replacing an entry has to give back the space the old one took,
+        // otherwise re-storing one URL inflates `bytes` for the life of the
+        // process and the number in the log stops meaning anything.
+        if let Some(old) = self.entries.insert(url.to_string(), Entry { value, size, used }) {
+            self.bytes = self.bytes.saturating_sub(old.size);
         }
         self.bytes += size;
-        self.entries.insert(url.to_string(), value);
+        while !self.entries.is_empty()
+            && (self.entries.len() > CACHE_MAX_ENTRIES || self.bytes > CACHE_MAX_BYTES)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(victim) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(victim.size);
+            }
+        }
+        self.bytes <= CACHE_MAX_BYTES
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
     }
 
     fn stats(&self) -> CacheStats {
@@ -290,10 +337,17 @@ impl Upstream {
                     // Only a success is ever stored, so a source that was down
                     // for a minute is retried on the next pass instead of being
                     // remembered as broken for the life of the process.
-                    self.cache
+                    let kept = self
+                        .cache
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .put(url, value.clone());
+                    if !kept {
+                        log_warn(&format!(
+                            "[{}] ответ {} не помещён в кэш: документ больше, чем весь кэш",
+                            self.name, url
+                        ));
+                    }
                 }
                 return Ok(value);
             }
@@ -832,7 +886,82 @@ mod tests {
         }
         let s = u.cache_stats();
         assert_eq!(s.entries, CACHE_MAX_ENTRIES, "кэш вырос за предел");
-        assert_eq!(s.refused, 8);
+        assert_eq!(s.refused, 0, "место освобождается вытеснением, а не отказом");
+    }
+
+    #[tokio::test]
+    async fn a_reference_document_still_counts_after_the_cache_is_full() {
+        // The failure this replaces: once the entry count was reached every
+        // later store was refused, so a document that arrived after that point
+        // was re-requested on every pass for the rest of the process — the one
+        // thing the cache exists to prevent.
+        let u = client();
+        for i in 0..CACHE_MAX_ENTRIES {
+            let (url, _rx) = spawn_counting_server(format!("{{\"a\":{}}}", i), 1);
+            u.get_json_cached(&url, Freshness::Forever).await.unwrap();
+        }
+        let (ref_url, ref_rx) = spawn_counting_server("{\"a\":99}".to_string(), 4);
+        for _ in 0..3 {
+            assert_eq!(u.get_json_cached(&ref_url, Freshness::Forever).await.unwrap()["a"], 99);
+        }
+        assert_eq!(served_up_to(&ref_rx, 1), 1, "справочный документ перезапрашивается");
+    }
+
+    #[tokio::test]
+    async fn the_byte_bound_is_a_total_and_not_a_per_document_one() {
+        // Checking each answer against the byte bound on its own lets 32
+        // answers of 900 KiB through, which is 28 MiB held for two documents'
+        // worth of traffic. The bound is on the total.
+        let chunk = "x".repeat(CACHE_MAX_BYTES / 4 + 64);
+        let u = client();
+        for i in 0..8 {
+            let (url, _rx) = spawn_counting_server(format!("{{\"a\":\"{}\",\"i\":{}}}", chunk, i), 1);
+            u.get_json_cached(&url, Freshness::Forever).await.unwrap();
+        }
+        let s = u.cache_stats();
+        assert!(
+            s.bytes <= CACHE_MAX_BYTES,
+            "в кэше {} байт при пределе {}",
+            s.bytes,
+            CACHE_MAX_BYTES
+        );
+        // A sixth document cannot fit alongside four, so the cache settles at
+        // four rather than at eight.
+        assert!(s.entries >= 1 && s.entries <= 5, "записей: {}", s.entries);
+    }
+
+    #[tokio::test]
+    async fn storing_the_same_document_again_does_not_inflate_the_byte_total() {
+        // The old `put` added the new size to the total and dropped the old
+        // entry, so a URL fetched twice was counted twice and the number in the
+        // log grew without the cache holding anything.
+        let u = client();
+        let (url, _rx) = spawn_counting_server("{\"a\":1}".to_string(), 2);
+        u.get_json_cached(&url, Freshness::Forever).await.unwrap();
+        let one = u.cache_stats().bytes;
+        // Forced past the read path so the same URL is stored a second time.
+        u.cache.lock().unwrap().put(&url, serde_json::json!({"a": 1}));
+        assert_eq!(u.cache_stats().bytes, one);
+        assert_eq!(u.cache_stats().entries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_document_too_big_for_the_whole_cache_is_refused_and_changes_nothing() {
+        // Nothing can be evicted to make room for this, so the only honest
+        // answer is to keep it out — and the documents already held must
+        // survive, since refusing is not a reason to empty the cache.
+        let u = client();
+        let (small_url, _rx) = spawn_counting_server("{\"a\":1}".to_string(), 1);
+        u.get_json_cached(&small_url, Freshness::Forever).await.unwrap();
+
+        let big = format!("{{\"a\":\"{}\"}}", "x".repeat(CACHE_MAX_BYTES + 16));
+        let (big_url, _rx2) = spawn_counting_server(big, 1);
+        u.get_json_cached(&big_url, Freshness::Forever).await.unwrap();
+
+        let s = u.cache_stats();
+        assert_eq!(s.refused, 1);
+        assert_eq!(s.entries, 1, "отказ вытеснил всё, что было в кэше");
+        assert!(s.bytes < CACHE_MAX_BYTES);
     }
 
     #[test]
