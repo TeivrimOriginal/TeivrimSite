@@ -4,13 +4,19 @@ pub mod detail;
 pub mod favorites;
 pub mod handlers;
 pub mod images;
+pub mod sitemap;
 pub mod stats;
 pub mod sync;
 
 use actix_web::http::Method;
 use actix_web::{web, HttpRequest, HttpResponse};
 
-pub fn configure(cfg: &mut web::ServiceConfig, max_per_page: i64, cors_origins: &[String]) {
+pub fn configure(
+    cfg: &mut web::ServiceConfig,
+    max_per_page: i64,
+    cors_origins: &[String],
+    public_base_url: &str,
+) {
     let cors = crate::http::cors::Cors::new(cors_origins.to_vec());
 
     cfg.service(
@@ -42,6 +48,15 @@ pub fn configure(cfg: &mut web::ServiceConfig, max_per_page: i64, cors_origins: 
             .route("/favorites/{uid}", web::delete().to(handlers::favorites_remove))
             // --- images ---
             .route("/img", web::get().to(images::proxy))
+            // --- sitemap ---
+            //
+            // Two paths, because a sitemap of a real catalogue is over the
+            // protocol's fifty-thousand limit and the index has to name the
+            // parts. The base address is app data rather than a captured
+            // string so the two handlers cannot be given different ones.
+            .app_data(web::Data::new(std::sync::Arc::new(public_base_url.to_string())))
+            .route("/sitemap.xml", web::get().to(sitemap::index_handler))
+            .route("/sitemap-{n}.xml", web::get().to(sitemap::part_handler))
             // Preflight catch-all, registered last so it only sees OPTIONS
             // requests that no real route claimed.
             .route(
@@ -106,7 +121,7 @@ mod tests {
                     .app_data(web::Data::new(crate::http::ratelimit::Limiter::new(600)))
                     .app_data(web::Data::new(crate::http::ratelimit::Limiter::new(60)))
                     $($extra)*
-                    .configure(|cfg| configure(cfg, 100, &["*".to_string()])),
+                    .configure(|cfg| configure(cfg, 100, &["*".to_string()], "https://anime.test")),
             )
             .await
         };
@@ -715,5 +730,150 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // ------------------------------------------------------------ the sitemap
+
+    /// Reads a body as text, for the two XML responses.
+    async fn body_text<B>(res: ServiceResponse<B>) -> String
+    where
+        B: actix_web::body::MessageBody,
+        B::Error: std::fmt::Display,
+    {
+        let bytes = match to_bytes(res.into_body()).await {
+            Ok(b) => b,
+            Err(e) => panic!("не удалось прочитать тело: {}", e),
+        };
+        String::from_utf8(bytes.to_vec()).expect("xml в utf-8")
+    }
+
+    fn seed_anime(c: &rusqlite::Connection, uid: &str) {
+        c.execute(
+            "INSERT INTO anime (uid, is_adult, created_at, updated_at) VALUES (?1, 0, 1700000000, 1700000000)",
+            [uid],
+        )
+        .expect("вставка");
+    }
+
+    #[actix_web::test]
+    async fn the_sitemap_index_is_served_and_names_its_parts() {
+        // `robots.txt` points here, so this used to be a 404 on every crawl.
+        let db = test_db();
+        seed_anime(&db.conn(), "al:1");
+        seed_anime(&db.conn(), "al:2");
+        let app = app!(&db);
+        let res = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/sitemap.xml").to_request(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("content-type").unwrap(), "application/xml; charset=utf-8");
+        assert!(res.headers().contains_key("cache-control"));
+        let body = body_text(res).await;
+        assert!(body.contains("<sitemapindex"), "{}", body);
+        assert!(body.contains("https://anime.test/sitemap-1.xml"), "{}", body);
+    }
+
+    #[actix_web::test]
+    async fn a_sitemap_part_lists_the_catalogue_with_the_configured_base() {
+        let db = test_db();
+        seed_anime(&db.conn(), "al:16498");
+        let app = app!(&db);
+        let res = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/sitemap-1.xml").to_request(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_text(res).await;
+        assert!(body.contains("<loc>https://anime.test/anime/al:16498</loc>"), "{}", body);
+        assert!(body.contains("<lastmod>2023-11-14</lastmod>"), "{}", body);
+    }
+
+    #[actix_web::test]
+    async fn a_part_that_does_not_exist_is_a_404() {
+        // A 200 with an empty list would tell a crawler the site shrank.
+        let db = test_db();
+        let app = app!(&db);
+        let res = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/sitemap-9.xml").to_request(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn a_sitemap_is_served_for_an_empty_catalogue() {
+        // A fresh deployment is what a crawler meets first, and "nothing to
+        // index" has to be an empty map rather than a 404.
+        let db = test_db();
+        let app = app!(&db);
+        for uri in ["/api/sitemap.xml", "/api/sitemap-1.xml"] {
+            let res = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{}", uri);
+            let body = body_text(res).await;
+            assert!(body.trim_end().ends_with("</urlset>") || body.trim_end().ends_with("</sitemapindex>"), "{}", uri);
+        }
+    }
+
+    /// The shape `tools/test-favorites-patch.ps1` reads.
+    ///
+    /// That script was written when the endpoint answered a bare array and was
+    /// never updated when it became a `Paged` envelope — so `$_ .uid` was
+    /// undefined on every row and its three read-path checks compared `$null`
+    /// against values it had just written. A script is not run by `cargo test`,
+    /// so the contract it depends on is pinned here instead, where a change to
+    /// the envelope has to be acknowledged.
+    ///
+    /// The handler is a one-line wrapper around `list_with_anime`, and the point
+    /// is the serialised shape, so the call is made directly.
+    // `actix_web::test` rather than `test`, because this module imports the
+    // former under the name `test` and the bare attribute would resolve to it.
+    #[actix_web::test]
+    async fn the_watchlist_answers_with_the_envelope_the_tool_reads() {
+        let db = test_db();
+        let user = {
+            let c = db.conn();
+            c.execute(
+                "INSERT INTO anime (uid, title_romaji, is_adult, created_at) VALUES ('al:1', 'One', 0, 1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO users (username, username_key, password_hash, created_at) VALUES ('u','u','h',1)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO favorites (user_id, uid, status, is_favorite, score, created_at, updated_at)
+                 VALUES (1, 'al:1', 'watching', 1, 6, 1, 1)",
+                [],
+            )
+            .unwrap();
+            c.query_row("SELECT id FROM users", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+
+        let conn = db.conn();
+        let filter = crate::api::favorites::ListFilter { limit: Some(10), ..Default::default() };
+        let page = crate::api::favorites::list_with_anime(&conn, user, &filter).expect("список");
+        let json = serde_json::to_value(&page).expect("json");
+
+        // The envelope itself: what the tool iterates and counts.
+        assert!(json["items"].is_array(), "нет items: {}", json);
+        assert!(json["total"].is_number(), "нет total: {}", json);
+        assert!(json["has_more"].is_boolean(), "нет has_more: {}", json);
+
+        // A row: the catalogue fields are flattened beside `library`, which is
+        // what lets one card renderer draw both the catalogue and the list.
+        let row = &json["items"][0];
+        assert_eq!(row["uid"], "al:1", "uid не на верхнем уровне: {}", row);
+        assert_eq!(row["title"], "One", "поля каталога потеряны: {}", row);
+        assert_eq!(row["library"]["status"], "watching", "{}", row);
+        assert_eq!(row["library"]["score"], 6, "{}", row);
+        assert_eq!(row["library"]["is_favorite"], true, "{}", row);
+        // And no wrapper object in between, which is the mistake the tool made.
+        assert!(row.get("item").is_none(), "строка обёрнута в item: {}", row);
     }
 }

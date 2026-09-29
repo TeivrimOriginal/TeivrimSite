@@ -140,6 +140,7 @@ async fn main() -> std::io::Result<()> {
     let max_per_page = cfg.max_per_page;
     let cors = http::cors::Cors::new(cfg.cors_origins.clone());
     let cors_origins = cfg.cors_origins.clone();
+    let public_base_url = cfg.public_base_url.clone();
     // Shared between the auth endpoints (10 per 10 min) and the image proxy
     // (240 per minute); the per-endpoint budget is passed at the call site.
     let auth_limiter = web::Data::new(http::ratelimit::Limiter::new(600));
@@ -162,6 +163,7 @@ async fn main() -> std::io::Result<()> {
                 frontend_dir.clone(),
                 max_per_page,
                 cors_origins.clone(),
+                public_base_url.clone(),
             ))
     })
     .client_request_timeout(Duration::from_secs(30))
@@ -172,9 +174,14 @@ async fn main() -> std::io::Result<()> {
     .await
 }
 
-fn api_routes(root: PathBuf, max_per_page: i64, cors_origins: Vec<String>) -> impl FnOnce(&mut web::ServiceConfig) {
+fn api_routes(
+    root: PathBuf,
+    max_per_page: i64,
+    cors_origins: Vec<String>,
+    public_base_url: String,
+) -> impl FnOnce(&mut web::ServiceConfig) {
     move |cfg: &mut web::ServiceConfig| {
-        api::configure(cfg, max_per_page, &cors_origins);
+        api::configure(cfg, max_per_page, &cors_origins, &public_base_url);
         pages(cfg, root.clone());
     }
 }
@@ -234,10 +241,13 @@ fn pages(cfg: &mut web::ServiceConfig, root: PathBuf) {
 
     // Well-known files that browsers and crawlers request from the site root
     // rather than from /static/.
+    //
+    // `/sitemap.xml` is not among them on purpose: it used to be, pointing at a
+    // file nobody wrote, so every crawler that followed the pointer got a 404.
+    // It is generated from the database now and lives with the API routes.
     for (path, file) in [
         ("/robots.txt", "robots.txt"),
         ("/manifest.webmanifest", "manifest.webmanifest"),
-        ("/sitemap.xml", "sitemap.xml"),
         ("/favicon.ico", "static/icon-192.png"),
     ] {
         cfg.route(

@@ -33,6 +33,14 @@ pub struct Config {
     pub max_per_page: i64,
     /// Upstream request timeout, seconds.
     pub upstream_timeout_secs: u64,
+    /// The address a crawler should be pointed at, without a trailing slash.
+    ///
+    /// A sitemap is a list of absolute URLs by definition, and the address the
+    /// server happens to listen on is the wrong one: behind a reverse proxy it
+    /// is `0.0.0.0:8082`, and that is what would end up in the file if it were
+    /// guessed. So it is configuration, with a value that is obviously a
+    /// placeholder rather than something plausible enough to ship by accident.
+    pub public_base_url: String,
 }
 
 impl Config {    pub fn from_env() -> Config {
@@ -67,6 +75,9 @@ impl Config {    pub fn from_env() -> Config {
             kitsu_enrich_limit: num(var("KITSU_ENRICH_LIMIT"), 2_000).clamp(0, 50_000),
             max_per_page: num(var("MAX_PER_PAGE"), 100).clamp(1, 500),
             upstream_timeout_secs: num(var("UPSTREAM_TIMEOUT_SECS"), 45).clamp(5, 300),
+            public_base_url: or(var("PUBLIC_BASE_URL"), "http://localhost:8082")
+                .trim_end_matches('/')
+                .to_string(),
         }
     }
 
@@ -145,6 +156,28 @@ mod tests {
         assert_eq!(c.max_per_page, 100);
         assert_eq!(c.upstream_timeout_secs, 45);
         assert_eq!(c.anilist_client_id, None);
+        assert_eq!(c.public_base_url, "http://localhost:8082");
+    }
+
+    #[test]
+    fn the_public_base_url_loses_its_trailing_slash() {
+        // A sitemap address is built by concatenation, so `https://a.example/`
+        // would produce `https://a.example//anime/al:1`. A crawler treats that
+        // as a different page.
+        let c = cfg(&[("PUBLIC_BASE_URL", "https://anime.example/")]);
+        assert_eq!(c.public_base_url, "https://anime.example");
+        let c = cfg(&[("PUBLIC_BASE_URL", "https://anime.example///")]);
+        assert_eq!(c.public_base_url, "https://anime.example");
+        let c = cfg(&[("PUBLIC_BASE_URL", "https://anime.example")]);
+        assert_eq!(c.public_base_url, "https://anime.example");
+    }
+
+    #[test]
+    fn a_blank_public_base_url_is_the_placeholder() {
+        // A blank value has to fall back rather than become an empty string,
+        // which would put every URL in the sitemap at the site root.
+        let c = cfg(&[("PUBLIC_BASE_URL", "   ")]);
+        assert_eq!(c.public_base_url, "http://localhost:8082");
     }
 
     #[test]
