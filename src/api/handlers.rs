@@ -176,10 +176,10 @@ pub async fn filters(db: web::Data<Handle>) -> HttpResponse {
         let conn = db.conn().map_err(|e| ApiError::internal(e.to_string()))?;
         let (ymin, ymax) = detail::year_bounds(&conn)?;
         Ok(serde_json::json!({
-            "formats": detail::distinct_values(&conn, "format")?,
-            "statuses": detail::distinct_values(&conn, "status")?,
-            "seasons": detail::distinct_values(&conn, "season")?,
-            "countries": detail::distinct_values(&conn, "country_of_origin")?,
+            "formats": detail::distinct_values(&conn, detail::Facet::Format)?,
+            "statuses": detail::distinct_values(&conn, detail::Facet::Status)?,
+            "seasons": detail::distinct_values(&conn, detail::Facet::Season)?,
+            "countries": detail::distinct_values(&conn, detail::Facet::Country)?,
             "year_min": ymin,
             "year_max": ymax,
         }))

@@ -482,12 +482,40 @@ pub fn raw_row(conn: &Connection, uid: &str) -> ApiResult<Option<Value>> {
     Ok(Some(Value::Object(obj)))
 }
 
+/// The columns the filter sheet offers.
+///
+/// An enum rather than a `&str`, because the name is interpolated into the SQL
+/// and a string parameter is one careless caller away from an injection. There
+/// is no way to spell a column that is not on this list, so the comment that
+/// used to promise "every call site passes a literal" is not needed to keep the
+/// promise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Facet {
+    Format,
+    Status,
+    Season,
+    Country,
+}
+
+impl Facet {
+    /// The column, spelled exactly as the schema has it.
+    pub fn column(self) -> &'static str {
+        match self {
+            Facet::Format => "format",
+            Facet::Status => "status",
+            Facet::Season => "season",
+            // The schema calls it `country_of_origin`; the wire calls it
+            // `country`. Only this mapping knows that.
+            Facet::Country => "country_of_origin",
+        }
+    }
+}
+
 /// Values used by the filter UI. Cached by the caller.
-pub fn distinct_values(conn: &Connection, column: &str) -> ApiResult<Vec<String>> {
-    // `column` is never user input — every call site passes a literal.
+pub fn distinct_values(conn: &Connection, facet: Facet) -> ApiResult<Vec<String>> {
     let sql = format!(
         "SELECT DISTINCT {0} AS v FROM anime WHERE {0} IS NOT NULL AND {0} <> '' ORDER BY v",
-        column
+        facet.column()
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -844,8 +872,43 @@ mod tests {
             )
             .unwrap();
         }
-        let v = distinct_values(&c, "format").unwrap();
+        let v = distinct_values(&c, Facet::Format).unwrap();
         assert_eq!(v, vec!["MOVIE".to_string(), "TV".to_string()]);
+    }
+
+    /// The country facet is the one whose wire name and column name differ, so
+    /// the mapping is checked rather than trusted: a rename on either side would
+    /// show an empty dropdown rather than an error.
+    #[test]
+    fn every_facet_names_a_column_that_exists() {
+        assert_eq!(Facet::Format.column(), "format");
+        assert_eq!(Facet::Status.column(), "status");
+        assert_eq!(Facet::Season.column(), "season");
+        assert_eq!(Facet::Country.column(), "country_of_origin");
+        // Against a real schema, not a claim about it.
+        for facet in [Facet::Format, Facet::Status, Facet::Season, Facet::Country] {
+            let column = facet.column();
+            let values = distinct_values(&conn(), facet).unwrap_or_else(|e| panic!("{}: {}", column, e));
+            assert!(values.is_empty(), "{} нашёлся в пустой базе", column);
+        }
+    }
+
+    /// The list is ordered, because the frontend draws it as a dropdown and
+    /// SQLite does not promise an order without one — an unordered `DISTINCT`
+    /// reshuffles the options between two requests.
+    #[test]
+    fn facet_values_come_back_sorted_and_without_the_blanks() {
+        let c = conn();
+        for (i, format) in ["ONA", "TV", "Movie", "OVA", ""].iter().enumerate() {
+            c.execute(
+                "INSERT INTO anime (uid, format, is_adult, created_at) VALUES (?1, ?2, 0, 1)",
+                rusqlite::params![format!("al:{}", i), format],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO anime (uid, is_adult, created_at) VALUES ('al:null', 0, 1)", [])
+            .unwrap();
+        assert_eq!(distinct_values(&c, Facet::Format).unwrap(), vec!["Movie", "ONA", "OVA", "TV"]);
     }
 
     #[test]
