@@ -48,15 +48,35 @@ pub fn tick(claimed: bool) -> Tick {
     }
 }
 
+/// What claiming the pass flag produced.
+///
+/// Two shapes rather than `Result<RunGuard, Tick>`, because the error case of a
+/// `Result` can hold any `Tick`, and `Tick::Run` means "go" — so a caller could
+/// receive `Err(Tick::Run)` with no guard in hand and have nowhere to put it.
+/// The loop spelled that case out as `unreachable!`, which is a promise about
+/// the implementation rather than a property of the type. Here the type makes it
+/// unrepresentable: to get `Run` you must carry the guard that permits it.
+pub enum Claim {
+    /// The flag was taken. The guard is held for as long as the pass runs.
+    Acquired(super::RunGuard),
+    /// A pass is already in flight; this tick is a no-op.
+    Busy,
+}
+
 /// The decision and the claim, in one step.
 ///
-/// `Ok` carries the guard, so the flag is held for exactly as long as the pass
-/// runs and no longer — including when the pass panics, because the guard is
-/// dropped on the way out.
-pub fn claim_tick() -> Result<super::RunGuard, Tick> {
+/// `Acquired` carries the guard, so the flag is held for exactly as long as the
+/// pass runs and no longer — including when the pass panics, because the guard
+/// is dropped on the way out.
+pub fn claim_tick() -> Claim {
     match try_begin_run() {
-        Some(guard) => Ok(guard),
-        None => Err(tick(false)),
+        Some(guard) => Claim::Acquired(guard),
+        None => {
+            // `tick` decides, `claim_tick` carries out: one place decides what a
+            // missed flag means, so the loop and the tests cannot drift apart.
+            debug_assert_eq!(tick(false), Tick::Busy);
+            Claim::Busy
+        }
     }
 }
 
@@ -87,16 +107,15 @@ pub fn spawn(ctx: Ctx, interval: Duration) -> bool {
             // One step, one answer: the flag is taken here and the pass cannot
             // start without it, so a manual start arriving at the same moment
             // makes this tick a no-op instead of a second pass.
-            let guard = match claim_tick() {
-                Ok(guard) => guard,
-                Err(Tick::Busy) => {
-                    log_info("[sync] предыдущий проход ещё идёт, этот тик пропущен");
-                    continue;
+            match claim_tick() {
+                Claim::Acquired(guard) => {
+                    refresh(&ctx).await;
+                    drop(guard);
                 }
-                Err(Tick::Run) => unreachable!("claim_tick отдаёт Run только с гвардом"),
-            };
-            refresh(&ctx).await;
-            drop(guard);
+                Claim::Busy => {
+                    log_info("[sync] предыдущий проход ещё идёт, этот тик пропущен");
+                }
+            }
         }
     });
     true
@@ -174,14 +193,22 @@ mod tests {
     #[tokio::test]
     async fn a_tick_claims_the_flag_and_holds_it_for_the_pass() {
         let _serial = crate::loader::RUN_FLAG_LOCK.lock().await;
-        let guard = claim_tick().expect("свободный флаг должен достаться тику");
+        let Claim::Acquired(guard) = claim_tick() else {
+            panic!("проход должен взять флаг, ведь его никто не держит");
+        };
         assert!(crate::loader::is_running(), "гвард не поднял флаг");
         // While the pass is "running" the next tick is a no-op — this is the
         // timer and a manual start colliding, and the claim is what settles it.
-        assert!(claim_tick().is_err(), "второй тик всё-таки получил флаг");
+        assert!(
+            matches!(claim_tick(), Claim::Busy),
+            "второй претендент на флаг обязательно получить отказ"
+        );
         drop(guard);
         assert!(!crate::loader::is_running(), "гвард не отпустил флаг");
-        assert!(claim_tick().is_ok(), "после освобождения флаг снова доступен");
+        assert!(
+            matches!(claim_tick(), Claim::Acquired(_)),
+            "флаг свободен, следующий тик его возьмёт"
+        );
     }
 
     /// The two-call version this replaced could not be tested at all: whether
@@ -193,7 +220,7 @@ mod tests {
     async fn a_busy_pass_turns_the_tick_into_a_no_op() {
         let _serial = crate::loader::RUN_FLAG_LOCK.lock().await;
         let _held = try_begin_run().expect("флаг занят другим проходом");
-        assert_eq!(claim_tick().err(), Some(Tick::Busy));
+        assert!(matches!(claim_tick(), Claim::Busy));
         assert!(crate::loader::is_running(), "пропущенный тик не должен снимать чужой флаг");
     }
 
