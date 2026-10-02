@@ -8,10 +8,25 @@ plugins {
 }
 
 /**
+ * The address a release build talks to when the properties file does not name
+ * one.
+ *
+ * It has to be written down here rather than read from the file alone, because
+ * `Properties.getProperty` returns null for a key that is not in the file, and
+ * `"\"${null}\""` interpolates to the four-letter string `null` — which is a
+ * valid build constant. The release APK would then ship pointing at a host
+ * called `null`, and every request would fail with a DNS error instead of the
+ * build telling anyone anything.
+ */
+val DEFAULT_API_BASE_URL = "https://anime.teivrim.ru/"
+
+/**
  * Reads the signing configuration, or returns null when it is absent.
  *
  * Missing signing must not break the build: a fresh clone should still be able
- * to run `assembleDebug` and produce an (unsigned) release bundle.
+ * to run `assembleDebug` and produce an (unsigned) release bundle. A file that
+ * exists but is missing a *key* is the other half of that: it is present, so
+ * the missing-property branches below are the ones that have to hold.
  */
 fun loadKeystoreProperties(): Properties? {
     val file = rootProject.file("keystores/keystore.properties")
@@ -65,10 +80,17 @@ android {
             )
             val props = loadKeystoreProperties()
             if (props != null) {
-                buildConfigField("String", "API_BASE_URL", "\"${props.getProperty("apiBaseUrl")}\"")
+                // `getProperty` is null for an absent key, and a null interpolated
+                // into a build constant is the string "null" — so every read here
+                // has to name what it does without one.
+                buildConfigField(
+                    "String",
+                    "API_BASE_URL",
+                    "\"${props.getProperty("apiBaseUrl") ?: DEFAULT_API_BASE_URL}\"",
+                )
                 signingConfig = signingConfigs.getByName("release")
             } else {
-                buildConfigField("String", "API_BASE_URL", "\"https://anime.teivrim.ru/\"")
+                buildConfigField("String", "API_BASE_URL", "\"$DEFAULT_API_BASE_URL\"")
                 logger.warn(
                     "keystores/keystore.properties not found: the release bundle will be UNSIGNED"
                 )

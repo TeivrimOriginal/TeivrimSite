@@ -99,13 +99,19 @@ OpenSSL не нужно.
 
 `page`, `per_page` (до `MAX_PER_PAGE`), `q`, `sort`, `format`, `status`,
 `season`, `season_year`, `genre`, `tag`, `studio`, `country`,
-`year` / `year_from` / `year_to`, `score_from` / `score_to`,
-`duration_from` / `duration_to`, `episodes_from` / `episodes_to`,
-`adult` (`no` / `only`), `has_ru`, `has_trailer`, `in_list`.
+`year`, `year_from`, `year_to`, `score_from`, `score_to`,
+`duration_from`, `duration_to`, `episodes_from`, `episodes_to`,
+`adult` (`no` / `only`), `licensed` (`yes` / `no` / `only`),
+`has_russian` (`yes`), `has_trailer` (`yes`), `in_list`.
+
+`has_russian` принимает и короткое имя `has_ru` — это алиас, оставшийся для
+закладок со старой сборки; описывать его здесь незачем, новому клиенту он не
+нужен.
 
 `sort`: `popularity` (по умолчанию), `score`, `score_asc`, `rating_count`,
-`favourites`, `trending`, `year`, `year_asc`, `title`, `title_desc`,
-`title_ru`, `episodes`, `duration`, `added`, `updated`, `id`, `id_desc`.
+`rating_count_asc`, `favourites`, `trending`, `year`, `year_asc`, `title`,
+`title_desc`, `title_ru`, `episodes`, `episodes_asc`, `duration`, `added`,
+`updated`, `id`, `id_desc`.
 
 Ответ:
 
@@ -153,7 +159,7 @@ MAL-запись 21 и Shikimori-запись 21 схлопывались в о�
 | `PATCH` | `/api/favorites/{uid}` | то же частично |
 | `DELETE` | `/api/favorites/{uid}` | удалить |
 
-`status`: `watching`, `planned`, `completed`, `dropped`.
+`status`: `watching`, `planned`, `completed`, `dropped`, `paused`.
 `is_favorite` — отдельная «звезда», не то же самое, что статус: «запланировано
 и любимое» — обычное сочетание.
 

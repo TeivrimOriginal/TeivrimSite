@@ -303,6 +303,107 @@ mod tools {
         }
     }
 
+    // ------------------------------------------------------- build.gradle.kts
+
+    /// The release build must never bake in a value nobody chose.
+    ///
+    /// `keystores/keystore.properties` is written by a script on one machine and
+    /// hand-edited on the next, so "the file exists" and "the file says what the
+    /// build needs" are two different questions. `Properties.getProperty` answers
+    /// the second with null for an absent key, and `"\"${null}\""` interpolates to
+    /// the four-letter string `null` — a perfectly valid build constant. The
+    /// release APK would then point at a host called `null`, and the only symptom
+    /// would be a DNS failure on every request, at runtime, on a user's phone.
+    ///
+    /// Gradle cannot run here (no JDK for the Android plugin, no SDK), so the
+    /// check is on the source: every `getProperty` read that reaches a build
+    /// constant has to name what it does without a value.
+    #[test]
+    fn no_build_constant_is_interpolated_from_a_property_that_may_be_absent() {
+        let gradle = read("android/app/build.gradle.kts");
+
+        // The address a release build talks to has to be written down in one
+        // place, and both branches have to come from it.
+        let default = "val DEFAULT_API_BASE_URL = \"https://anime.teivrim.ru/\"";
+
+        // Every `getProperty("…")` read in the file, with the line it is on.
+        let reads: Vec<(&str, usize)> = gradle
+            .lines()
+            .enumerate()
+            .filter_map(|(n, l)| {
+                let at = l.find("getProperty(\"")?;
+                let rest = &l[at + "getProperty(\"".len()..];
+                let close = rest.find('"')?;
+                Some((&rest[..close], n + 1))
+            })
+            .collect();
+        assert!(reads.len() >= 5, "разобрано {} чтений свойства", reads.len());
+
+        for (key, line) in &reads {
+            let source = gradle.lines().nth(line - 1).expect("строка прочитана");
+            // The read must be resolved — `?: …`, or an explicit null check —
+            // before it is used. The signing reads are handed straight to
+            // Gradle's own setters, which reject null with a message naming the
+            // key; only the interpolated constants have no such safety net.
+            let interpolated = source.contains("${props.getProperty");
+            if !interpolated {
+                continue;
+            }
+            assert!(
+                source.contains("?:") || source.contains("DEFAULT_API_BASE_URL"),
+                "свойство `{}` на строке {} попадает в buildConfigField без запасного \
+                 значения: если ключа нет в файле, туда попадёт строка \"null\"",
+                key,
+                line
+            );
+        }
+
+        // And the fallback itself has to exist and be used by both branches, or
+        // the guard above is guarding nothing.
+        assert!(gradle.contains(default), "в build.gradle.kts нет DEFAULT_API_BASE_URL");
+        let used = gradle.matches("DEFAULT_API_BASE_URL").count();
+        assert_eq!(
+            used, 3,
+            "DEFAULT_API_BASE_URL упомянут {} раз: объявление и обе ветки release",
+            used
+        );
+
+        // The value has to be https. Cleartext is blocked by the network security
+        // config for every host except the emulator loopback, so a release build
+        // pointing at http:// reaches nothing at all — and the failure is a
+        // blocked connection rather than anything that names the setting.
+        // The value is the text between the *second* and third quotes of the
+        // declaration: the first pair belongs to the property name and the text
+        // before `=`, and taking the pair after that lands on the next line's
+        // own string.
+        let url = gradle
+            .lines()
+            .find(|l| l.trim_start().starts_with("val DEFAULT_API_BASE_URL"))
+            .and_then(|l| l.split("= \"").nth(1))
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("");
+        assert!(url.starts_with("https://"), "адрес релиза должен быть https: {}", url);
+
+        // The template the script and the README point at has to carry the key,
+        // or the guard is the only thing that ever mentions it.
+        let template = read("android/keystores/keystore.properties.example");
+        assert!(
+            template.lines().any(|l| l.starts_with("apiBaseUrl=")),
+            "в шаблоне keystore.properties нет apiBaseUrl"
+        );
+        // And the writer of that file has to write it: a key the script omits is
+        // a key nobody gets by running the script they were told to run.
+        let script = read("tools/make-keystore.ps1");
+        assert!(
+            script.contains("apiBaseUrl=$ApiBaseUrl"),
+            "make-keystore.ps1 не пишет apiBaseUrl в файл"
+        );
+        assert!(
+            script.contains("$ApiBaseUrl = \"https://anime.teivrim.ru/\""),
+            "у make-keystore.ps1 нет адреса по умолчанию — и он разойдётся с build.gradle.kts"
+        );
+    }
+
     // ------------------------------------------------------- make-icons.ps1
 
     /// Splits a call's arguments on the commas that separate them.
@@ -550,7 +651,15 @@ mod frontend {
         read(&format!("static/{}", name))
     }
 
-    /// Splits one `STRINGS` table out of `app.js`.
+    /// A file at the crate root — `README.md` and the Rust sources it is held
+/// against, which are outside `frontend/`.
+fn read_root(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("не прочитан {}: {}", path.display(), e))
+}
+
+/// Splits one `STRINGS` table out of `app.js`.
     ///
     /// The tables are the only nested block indented by twelve spaces in that
     /// file, which is what makes a textual split safe here. A change to the
@@ -859,6 +968,174 @@ mod frontend {
             unknown.is_empty(),
             "фронтенд шлёт параметр, которого нет в ListQuery (даст 400 на всю страницу): {:?}",
             unknown
+        );
+    }
+
+    /// The README is the fourth place the API is written down, and it is the
+    /// one nobody compiles.
+    ///
+    /// The three that fail loudly are covered elsewhere: `models.rs` against the
+    /// web client in `src/guard.rs`, against the Android app in
+    /// `src/android_contract.rs`, and both clients against the two of them. A
+    /// README is checked by nobody at all, and it is what a person writing a
+    /// fourth client reads first — so a parameter that was renamed two rounds
+    /// ago stays documented under its old name for as long as nobody notices,
+    /// and the person who trusts it sends a request that 400s.
+    #[test]
+    fn the_readme_describes_the_api_the_code_implements() {
+        let readme = read_root("README.md");
+        let catalog = read_root("src/api/catalog.rs");
+        let models = read_root("src/models.rs");
+
+        // --- the filter parameters of `/api/anime` ---
+        let section = readme
+            .split("#### Параметры `/api/anime`")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#### ").next())
+            .expect("в README есть раздел «Параметры /api/anime»");
+        // The parameter list ends at the `sort` line: everything after it is the
+        // sort orders and then an example response, and reading `score` or
+        // `popularity` as a filter parameter is the exact confusion the
+        // comparison is supposed to prevent.
+        let list = section
+            .split("\n`sort`:")
+            .next()
+            .expect("в README есть раздел «Параметры /api/anime»");
+        // `` `page`, `per_page` (до `MAX_PER_PAGE`), `q` … `` — the parameter is
+        // always the *first* backticked word of its clause, and a clause may
+        // carry a second in parentheses: `adult` (`no` / `only`) names one
+        // parameter and two values, and reading `no` as a parameter is the same
+        // confusion this check exists to prevent. So the first word of every
+        // comma-separated clause is the parameter, and the rest is prose.
+        let documented: BTreeSet<String> = list
+            .split(',')
+            .filter_map(|clause| {
+                let first = clause.split('`').nth(1)?;
+                let name = first.split([' ', '/']).next()?.trim();
+                (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                    .then(|| name.to_string())
+            })
+            .collect();
+        assert!(documented.len() >= 20, "разобрано {:?} параметров", documented);
+
+        let query = models
+            .split("pub struct ListQuery {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("ListQuery в models.rs");
+        let mut accepted: BTreeSet<String> = query
+            .lines()
+            .filter_map(|l| l.split("pub ").nth(1)?.split(':').next())
+            .map(|k| k.trim().to_string())
+            .collect();
+        // The alias is a valid parameter too, so documenting either name passes.
+        for alias in query
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("#[serde(alias = \"")?.split('"').next().map(str::to_string))
+        {
+            accepted.insert(alias);
+        }
+        assert!(accepted.contains("has_russian"), "список параметров не разобран: {:?}", accepted);
+
+        let unknown: Vec<&String> = documented.iter().filter(|k| !accepted.contains(*k)).collect();
+        assert!(
+            unknown.is_empty(),
+            "README обещает параметр, которого нет в ListQuery (даст 400): {:?}",
+            unknown
+        );
+        // And the reverse: a filter nobody can find because the README forgot it.
+        // The alias is deliberately absent — nobody should be told to use it.
+        let aliases: BTreeSet<String> = query
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("#[serde(alias = \"")?.split('"').next().map(str::to_string))
+            .collect();
+        let undocumented: Vec<&String> = accepted
+            .iter()
+            .filter(|k| !documented.contains(*k) && !aliases.contains(*k))
+            .collect();
+        assert!(
+            undocumented.is_empty(),
+            "фильтр есть в API, но не описан в README: {:?}",
+            undocumented
+        );
+
+        // --- the sort orders ---
+        let sorts_section = readme
+            .split("`sort`: ")
+            .nth(1)
+            // The list runs over several lines and ends at the blank line before
+            // the next paragraph; taking one line would compare four sorts and
+            // call the other sixteen undocumented.
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("в README есть список сортировок");
+        let documented_sorts: BTreeSet<String> = sorts_section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .collect();
+        assert!(documented_sorts.len() >= 15, "разобрано {:?} сортировок", documented_sorts);
+        // `popularity` is the default arm of the match rather than a listed one,
+        // so it is the one sort `order_clause` names without an arm — and it is
+        // exactly the one a client needs to know is the default.
+        // Only the *named* arms: `_ => "ORDER BY …"` is the fallback, not a sort a
+        // client can ask for by that name. Taken from the left of the `=>`, which
+        // is the sort itself, rather than from the right, which is the SQL.
+        let mut accepted_sorts: BTreeSet<String> = catalog
+            .lines()
+            .filter(|l| l.contains("=> \"ORDER BY") && !l.trim_start().starts_with('_'))
+            .filter_map(|l| l.split('"').nth(1).map(String::from))
+            .collect();
+        // `popularity` is the default arm rather than a listed one, so it is the
+        // one sort `order_clause` does not name — and it is exactly the one a
+        // client needs to know is the default, so it is added back by hand.
+        accepted_sorts.insert("popularity".to_string());
+        assert!(accepted_sorts.contains("title_ru"), "список сортировок не разобран");
+
+        let bad_sort: Vec<&String> = documented_sorts.iter().filter(|s| !accepted_sorts.contains(*s)).collect();
+        assert!(bad_sort.is_empty(), "README обещает сортировку, которой нет: {:?}", bad_sort);
+        let missing_sort: Vec<&String> = accepted_sorts.iter().filter(|s| !documented_sorts.contains(*s)).collect();
+        assert!(missing_sort.is_empty(), "сортировка есть в API, но не описана: {:?}", missing_sort);
+
+        // --- the watchlist statuses ---
+        let list_section = readme
+            .split("`status`: ")
+            .nth(1)
+            .and_then(|rest| rest.split('\n').next())
+            .expect("в README описан статус записи");
+        let documented_statuses: BTreeSet<String> = list_section
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .collect();
+        let valid = catalog
+            .lines()
+            .find(|l| l.contains("VALID_STATUSES:"))
+            .expect("VALID_STATUSES в catalog.rs");
+        let accepted_statuses: BTreeSet<String> = valid
+            .rsplit("&[")
+            .next()
+            .and_then(|s| s.split(']').next())
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|q| {
+                        let q = q.trim().trim_matches('"').trim();
+                        (!q.is_empty()).then(|| q.to_string())
+                    })
+                    .collect()
+            })
+            .expect("список статусов API");
+        // Five, and `paused` among them — the parser has to be reading the list
+        // rather than something smaller.
+        assert_eq!(accepted_statuses.len(), 5, "VALID_STATUSES разобран не полностью: {}", valid);
+        assert!(accepted_statuses.contains("paused"), "paused не разобран: {}", valid);
+
+        assert_eq!(
+            documented_statuses, accepted_statuses,
+            "README перечисляет статусы, расходящиеся с VALID_STATUSES"
         );
     }
 }

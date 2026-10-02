@@ -77,10 +77,18 @@ fun WatchlistScreen(
             val tabs = buildList<Pair<WatchFilter, String>> {
                 add(WatchFilter.All to strings.myList)
                 add(WatchFilter.Favorites to strings.favourites)
-                add(WatchFilter.Status(WatchStatus.Watching) to strings.watchStatusLabel("watching"))
-                add(WatchFilter.Status(WatchStatus.Planned) to strings.watchStatusLabel("planned"))
-                add(WatchFilter.Status(WatchStatus.Completed) to strings.watchStatusLabel("completed"))
-                add(WatchFilter.Status(WatchStatus.Dropped) to strings.watchStatusLabel("dropped"))
+                // Built from the enum rather than written out again: the tabs are
+                // the buckets `/api/favorites/counts` reports a number for, and a
+                // hand-written list is how `paused` ended up counted but
+                // unreachable — a row saved as paused could be neither opened nor
+                // put back. One list, and `src/android_contract.rs` holds it
+                // against the API's own.
+                WatchStatus.entries.forEach { status ->
+                    add(
+                        WatchFilter.Status(status) to
+                            strings.watchStatusLabel(status.api),
+                    )
+                }
             }
 
             LazyRow(

@@ -78,8 +78,24 @@ class AnimeRepository(
 
     // -------------------------------------------------------------- watchlist
 
+    /**
+     * Toggles the star, touching nothing else.
+     *
+     * This sends [FavoriteToggle] rather than [UpsertPayload] on purpose.
+     * `POST /api/favorites` has PATCH semantics: a field that is *absent* is
+     * left as it is, and a field that is an explicit `null` is erased — the
+     * server reads those three fields as `Option<Option<T>>` precisely to tell
+     * the two apart. The request encoder writes every property including nulls
+     * (`explicitNulls = true`), so a toggle built from [UpsertPayload] sends
+     * `"score": null, "progress": null, "notes": null` and silently deletes
+     * whatever the user had entered on the detail page.
+     *
+     * [FavoriteToggle] has no nullable property, so it cannot express "clear"
+     * even by accident. Only the detail page's full form may clear a field, and
+     * that is what [saveEntry] is for.
+     */
     suspend fun favorite(uid: String, favorite: Boolean) {
-        val payload = UpsertPayload(uid = uid, isFavorite = favorite)
+        val payload = FavoriteToggle(uid = uid, isFavorite = favorite)
         api.post<LibraryEntry>("api/favorites", api.encode(payload))
     }
 
@@ -90,15 +106,34 @@ class AnimeRepository(
         api.delete("api/favorites/${uid.urlPath()}")
     }
 
+    /**
+     * The watchlist rows, in the same envelope the catalogue uses.
+     *
+     * It is a `Paged`, not a bare array: `GET /api/favorites` answers with
+     * `items`/`page`/`per_page`/`total`/`total_pages`/`has_more`, because the
+     * web frontend draws the watchlist and the catalogue through one code path
+     * that reads `items` and `total`. Asking for a `List<ListEntry>` here threw
+     * a `SerializationException` on the first `{` — inside a `runCatching`, so
+     * the catalogue's stars silently never lit up, and inside a `catch (e:
+     * ApiException)`, which a serialization error is not, so the watchlist
+     * screen hung on its spinner forever. The names all matched; only the shape
+     * was wrong, and only a real request could have said so.
+     *
+     * `offset` is sent so the envelope's `total` and `has_more` mean something
+     * a caller can act on: the rows past the first `limit` are otherwise
+     * unreachable from here.
+     */
     suspend fun watchlist(
         status: WatchStatus? = null,
         favoritesOnly: Boolean = false,
         limit: Int = 200,
-    ): List<ListEntry> {
+        offset: Int = 0,
+    ): Paged<ListEntry> {
         val query = buildString {
             status?.let { appendParam("status", it.api) }
             if (favoritesOnly) appendParam("favorites", "1")
             appendParam("limit", limit.toString())
+            appendParam("offset", offset.toString())
         }
         return api.get("api/favorites?$query")
     }
@@ -146,3 +181,17 @@ data class UpsertPayload(
     val progress: Int? = null,
     val notes: String? = null,
 )
+
+/**
+ * Body of the star toggle — see [AnimeRepository.favorite].
+ *
+ * Every property is non-null and none has a default, so the request encoder
+ * cannot add a key the server would read as "clear this field". Reusing
+ * [UpsertPayload] here is what made tapping the star erase the score, the
+ * progress and the notes.
+ */
+@Serializable
+data class FavoriteToggle(
+    val uid: String,
+    val isFavorite: Boolean,
+    )

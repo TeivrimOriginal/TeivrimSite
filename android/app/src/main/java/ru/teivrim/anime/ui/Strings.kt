@@ -167,6 +167,10 @@ class Strings(private val lang: AppLanguage) {
             "planned" -> ru("Запланировано", "Planned")
             "completed" -> ru("Просмотрено", "Completed")
             "dropped" -> ru("Брошено", "Dropped")
+            // The same wording as the web frontend's `STATUS_LABELS`, so the
+            // two clients do not call one bucket two different names. Without
+            // this arm the raw wire value `paused` is what gets rendered.
+            "paused" -> ru("Пауза", "Paused")
             else -> api
         }
     }

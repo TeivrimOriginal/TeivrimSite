@@ -131,7 +131,7 @@ class CatalogViewModel(private val repo: AnimeRepository) : ViewModel() {
         }
         viewModelScope.launch {
             runCatching { repo.watchlist(limit = 500) }
-                .onSuccess { list -> _favUids.value = list.map { it.uid }.toSet() }
+                .onSuccess { page -> _favUids.value = page.items.map { it.uid }.toSet() }
                 .onFailure { if (it is ApiException.Unauthorized) _favUids.value = emptySet() }
         }
     }
@@ -264,10 +264,13 @@ class ListViewModel(private val repo: AnimeRepository) : ViewModel() {
         viewModelScope.launch {
             try {
                 val sel = _filter.value
+                // The envelope, not a bare list: the endpoint answers with
+                // `Paged`, and reading `.items` is what makes `total` and
+                // `has_more` reachable at all.
                 _entries.value = repo.watchlist(
                     status = (sel as? WatchFilter.Status)?.status,
                     favoritesOnly = sel is WatchFilter.Favorites,
-                )
+                ).items
                 _counts.value = repo.counts()
                 _status.value = CatalogStatus.Ready
             } catch (e: ApiException) {

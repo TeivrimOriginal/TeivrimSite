@@ -13,12 +13,23 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "anime")
 
-/** Watchlist statuses, in the order the UI shows them. */
+/**
+ * Watchlist statuses, in the order the UI shows them.
+ *
+ * The `api` values are the buckets `VALID_STATUSES` on the server accepts, and
+ * the two lists are kept equal in both directions by `src/android_contract.rs`.
+ * `paused` was missing here while `/api/favorites/counts` already carried a
+ * number for it: the server counted those rows, no screen could open that
+ * bucket, and nothing could put a row into it — a status reachable only from the
+ * web frontend. The detail page's editor is built from `WatchStatus.entries`, so
+ * the option appears as soon as the constant is here.
+ */
 enum class WatchStatus(val api: String) {
     Watching("watching"),
     Planned("planned"),
     Completed("completed"),
-    Dropped("dropped");
+    Dropped("dropped"),
+    Paused("paused");
 
     companion object {
         fun fromApi(value: String?): WatchStatus =
