@@ -53,6 +53,16 @@ pub struct CacheStats {
     pub refused: u64,
 }
 
+/// A successful response body together with the headers the page collector
+/// needs to decide whether to keep it.
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    pub body: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+}
+
 /// One stored answer, with what it costs and when it was last wanted.
 struct Entry {
     value: Value,
@@ -306,6 +316,18 @@ impl Upstream {
             .await
     }
 
+    /// GET returning the raw body instead of JSON, for the page collector.
+    ///
+    /// It goes through the same pacing, retries and `Retry-After` handling as
+    /// every other request; only the parser differs. The body is deliberately
+    /// not parsed here: an HTML document is not JSON, and hiding the status and
+    /// content type would make it impossible to tell a saved page from an error
+    /// page returned with HTTP 200.
+    pub async fn get_html(&self, url: &str) -> Result<RawResponse, String> {
+        self.fetch_text(|rb| async move { rb.send().await }, url, "GET")
+            .await
+    }
+
     async fn fetch<F, Fut>(
         &self,
         send: F,
@@ -313,6 +335,44 @@ impl Upstream {
         method: &str,
         store: bool,
     ) -> Result<Value, String>
+    where
+        F: Fn(reqwest::RequestBuilder) -> Fut,
+        Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    {
+        let raw = self.fetch_text(send, url, method).await?;
+        let value: Value = serde_json::from_str(&raw.body)
+            .map_err(|e| format!("json: {} (начало ответа: {})", e, truncate(&raw.body, 200)))?;
+        if store {
+            // Only a success is ever stored, so a source that was down for a
+            // minute is retried on the next pass instead of being remembered
+            // as broken for the life of the process.
+            let kept = self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .put(url, value.clone());
+            if !kept {
+                log_warn(&format!(
+                    "[{}] ответ {} не помещён в кэш: документ больше, чем весь кэш",
+                    self.name, url
+                ));
+            }
+        }
+        Ok(value)
+    }
+
+    /// The shared request loop: pacing, retries, rate-limit pauses and errors.
+    ///
+    /// JSON and HTML differ only in what happens to a successful body, so both
+    /// clients call this once. A second copy of the retry loop would drift: the
+    /// page collector would start honouring `Retry-After` differently from the
+    /// catalogue loaders and nobody would notice until a busy site banned us.
+    async fn fetch_text<F, Fut>(
+        &self,
+        send: F,
+        url: &str,
+        method: &str,
+    ) -> Result<RawResponse, String>
     where
         F: Fn(reqwest::RequestBuilder) -> Fut,
         Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
@@ -342,26 +402,24 @@ impl Upstream {
 
             let status = resp.status();
             if status.is_success() {
+                let status_code = status.as_u16();
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
                 let text = resp.text().await.map_err(|e| format!("body: {}", e))?;
-                let value: Value = serde_json::from_str(&text)
-                    .map_err(|e| format!("json: {} (начало ответа: {})", e, truncate(&text, 200)))?;
-                if store {
-                    // Only a success is ever stored, so a source that was down
-                    // for a minute is retried on the next pass instead of being
-                    // remembered as broken for the life of the process.
-                    let kept = self
-                        .cache
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .put(url, value.clone());
-                    if !kept {
-                        log_warn(&format!(
-                            "[{}] ответ {} не помещён в кэш: документ больше, чем весь кэш",
-                            self.name, url
-                        ));
-                    }
-                }
-                return Ok(value);
+                return Ok(RawResponse {
+                    body: text,
+                    status: status_code,
+                    content_type,
+                    etag,
+                });
             }
 
             if status.as_u16() == 429 || status.as_u16() == 403 {

@@ -103,6 +103,39 @@ Jikan.
 - The UI is fully usable anonymously; an account is only needed for the
   watchlist.
 
+## HTML page collector
+
+`src/pages/` is a separate subsystem from the three JSON catalogue loaders. It
+exists for operator-controlled HTML ingestion: fetch a page, parse it into a
+stable document shape, store it, and expose it through read/search endpoints.
+
+```
+seed URL / POST /api/pages/collect
+  → safe_http_url + host allow-list
+  → web_page_queue
+  → Collector::run / run_with_seeds
+      → Upstream::get_html (same pacing/retry rules as JSON fetches)
+      → pages::html::extract
+      → store::save (content hash, FTS row when changed)
+      → enqueue discovered links, same-host and depth-limited
+  → /api/pages, /api/pages/status, /api/pages/{id}
+```
+
+Important constraints:
+
+- **Allow-list before fetch.** `html::safe_http_url` and `host_allowed` are used
+  both when links are parsed and before a URL is queued/fetched. Userinfo,
+  non-http schemes, and off-host redirects/links are rejected.
+- **No dependency on HTML crates.** The parser is a small tokenizer in
+  `pages/html.rs` because the project keeps dependencies minimal and offline.
+- **Queue is durable state.** `web_page_queue` tracks attempts and in-flight
+  claims. A failed URL is not retried in the same pass generation; it becomes
+  claimable in the next pass. After three failures it is dropped from queue.
+- **Content hash gates rewrites.** Unchanged pages update fetch metadata but do
+  not churn the FTS index.
+- **Admin token gate.** `/api/pages/collect` and `/api/pages/abort` reuse the
+  same `sync::authorized` check as sync control endpoints.
+
 ## Request path
 
 ```

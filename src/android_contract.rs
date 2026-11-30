@@ -1398,9 +1398,11 @@ mod tests {
         // what says the parse found the registration block at all. The count is
         // asserted so that adding a route and not reading it here is a failing
         // test rather than a silently shorter list.
-        assert_eq!(routes.len(), 23, "{:#?}", routes);
-        // The four the app never calls, named so that dropping one of them from
-        // the router is noticed here rather than by a user's 404.
+        assert_eq!(routes.len(), 28, "{:#?}", routes);
+        // The routes the Android app never calls, named so that dropping one of
+        // them from the router is noticed here rather than by a user's 404. The
+        // page collector is deliberately in this list: the phone client has no
+        // screen for collected HTML yet, but the web operator console does.
         for want in [
             ("GET", "anime/{}/raw"),
             ("GET", "genres/{}/anime"),
@@ -1410,6 +1412,11 @@ mod tests {
             ("GET", "sitemap.xml"),
             ("GET", "sitemap-{}.xml"),
             ("PATCH", "favorites/{}"),
+            ("GET", "pages"),
+            ("GET", "pages/status"),
+            ("GET", "pages/{}"),
+            ("POST", "pages/collect"),
+            ("POST", "pages/abort"),
         ] {
             let key = (want.0.to_string(), want.1.to_string());
             assert!(routes.contains(&key), "маршрута {} нет: {:#?}", want.0, want.1);

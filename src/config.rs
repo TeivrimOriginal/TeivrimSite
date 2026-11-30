@@ -41,6 +41,23 @@ pub struct Config {
     /// guessed. So it is configuration, with a value that is obviously a
     /// placeholder rather than something plausible enough to ship by accident.
     pub public_base_url: String,
+
+    /// Starting URLs for the HTML page collector. Empty means the collector only
+    /// does work when an operator enqueues a URL through the API.
+    pub page_seeds: Vec<String>,
+    /// Additional hosts the collector may fetch. Hosts of `page_seeds` are
+    /// allowed automatically; an empty list with no seeds allows nothing.
+    pub page_allowed_hosts: Vec<String>,
+    /// How many pages one pass may fetch, and how deep it follows links.
+    pub page_max_pages: u32,
+    pub page_max_depth: u8,
+    /// How often the collector walks its queue, seconds. `0` disables the timer.
+    pub page_interval_secs: u64,
+    /// Whether the collector starts on boot. Only takes effect with seeds set.
+    pub page_collect_on_start: bool,
+    /// Request budget for the collector, per minute. Paced by the same upstream
+    /// client as the catalogue loaders.
+    pub page_rpm: u32,
 }
 
 impl Config {    pub fn from_env() -> Config {
@@ -78,6 +95,13 @@ impl Config {    pub fn from_env() -> Config {
             public_base_url: or(var("PUBLIC_BASE_URL"), "http://localhost:8082")
                 .trim_end_matches('/')
                 .to_string(),
+            page_seeds: list(var("PAGE_SEEDS")),
+            page_allowed_hosts: list(var("PAGE_ALLOWED_HOSTS")),
+            page_max_pages: num(var("PAGE_MAX_PAGES"), 200).clamp(1, 10_000),
+            page_max_depth: num(var("PAGE_MAX_DEPTH"), 2).clamp(0, 10),
+            page_interval_secs: num(var("PAGE_INTERVAL_SECS"), 3_600).clamp(0, 30 * 86_400),
+            page_collect_on_start: flag(var("PAGE_COLLECT_ON_START"), true),
+            page_rpm: num(var("PAGE_RPM"), 30).clamp(1, 600),
         }
     }
 
@@ -94,19 +118,27 @@ impl Config {    pub fn from_env() -> Config {
 /// refuse every browser while looking deliberate. An allow-list of zero entries
 /// is never what anyone meant.
 fn origins(value: Option<String>) -> Vec<String> {
-    let list: Vec<String> = value
+    let list = list(value);
+    if list.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        list
+    }
+}
+
+/// A comma-separated list of URLs or hosts, with blanks removed.
+///
+/// Shared by CORS and the page collector so both read a trailing comma the same
+/// way: an empty entry is not a host and not an origin.
+fn list(value: Option<String>) -> Vec<String> {
+    value
         .map(|v| {
             v.split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect()
         })
-        .unwrap_or_default();
-    if list.is_empty() {
-        vec!["*".to_string()]
-    } else {
-        list
-    }
+        .unwrap_or_default()
 }
 
 fn or(value: Option<String>, default: &str) -> String {
@@ -157,6 +189,38 @@ mod tests {
         assert_eq!(c.upstream_timeout_secs, 45);
         assert_eq!(c.anilist_client_id, None);
         assert_eq!(c.public_base_url, "http://localhost:8082");
+        assert!(c.page_seeds.is_empty());
+        assert!(c.page_allowed_hosts.is_empty());
+        assert_eq!(c.page_max_pages, 200);
+        assert_eq!(c.page_max_depth, 2);
+        assert_eq!(c.page_interval_secs, 3_600);
+        assert!(c.page_collect_on_start);
+        assert_eq!(c.page_rpm, 30);
+    }
+
+    #[test]
+    fn the_collector_reads_seeds_and_hosts_as_lists() {
+        let c = cfg(&[(
+            "PAGE_SEEDS",
+            " https://a.example/start , , https://b.example/news ",
+        )]);
+        assert_eq!(
+            c.page_seeds,
+            vec!["https://a.example/start", "https://b.example/news"]
+        );
+        let c = cfg(&[("PAGE_ALLOWED_HOSTS", "a.example, ,127.0.0.1:8080")]);
+        assert_eq!(c.page_allowed_hosts, vec!["a.example", "127.0.0.1:8080"]);
+    }
+
+    #[test]
+    fn the_collector_limits_are_clamped_to_something_a_run_can_survive() {
+        // Zero pages would make every pass a no-op that still logs a start and
+        // an end; an absurd depth would walk a site forever.
+        assert_eq!(cfg(&[("PAGE_MAX_PAGES", "0")]).page_max_pages, 1);
+        assert_eq!(cfg(&[("PAGE_MAX_PAGES", "999999")]).page_max_pages, 10_000);
+        assert_eq!(cfg(&[("PAGE_MAX_DEPTH", "255")]).page_max_depth, 10);
+        assert_eq!(cfg(&[("PAGE_INTERVAL_SECS", "-1")]).page_interval_secs, 3_600);
+        assert_eq!(cfg(&[("PAGE_INTERVAL_SECS", "0")]).page_interval_secs, 0);
     }
 
     #[test]

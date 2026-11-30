@@ -19,6 +19,7 @@ mod guard;
 mod http;
 mod loader;
 mod models;
+mod pages;
 mod sources;
 mod upstream;
 
@@ -58,6 +59,28 @@ async fn main() -> std::io::Result<()> {
         // still progressing.
         api::sync::reconcile_on_boot(&conn);
     }
+
+    // The page collector has its own budget and allow-list. It is created even
+    // with no seeds so the API is always present; an operator can queue a URL
+    // without restarting the process. Nothing is fetched until then.
+    let collector = Arc::new(match pages::Collector::new(db.clone(), &cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            log_error(&format!("[pages] {}", e));
+            std::process::exit(1);
+        }
+    });
+    if cfg.page_collect_on_start && !cfg.page_seeds.is_empty() {
+        let bg = collector.clone();
+        tokio::spawn(async move {
+            if let Err(e) = bg.run_with_seeds().await {
+                log_error(&format!("[pages] стартовый проход: {}", e));
+            }
+        });
+    } else {
+        log_info("[pages] стартовый проход не запущен (нет зерен или PAGE_COLLECT_ON_START=0)");
+    }
+    pages::spawn(collector.clone(), Duration::from_secs(cfg.page_interval_secs));
 
     let sources = match sources::Sources::new(&cfg) {
         Ok(s) => Arc::new(s),
@@ -135,6 +158,7 @@ async fn main() -> std::io::Result<()> {
     let db_data = web::Data::new(db);
     let token_data = web::Data::new(admin_token);
     let ctx_data = web::Data::new(ctx);
+    let collector_data = web::Data::new(collector);
     let image_cache = web::Data::new(api::images::ImageCache::default());
     let frontend_dir = cfg.frontend_dir.clone();
     let max_per_page = cfg.max_per_page;
@@ -151,6 +175,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(db_data.clone())
             .app_data(token_data.clone())
             .app_data(ctx_data.clone())
+            .app_data(collector_data.clone())
             .app_data(image_cache.clone())
             .app_data(auth_limiter.clone())
             .app_data(img_limiter.clone())

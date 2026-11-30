@@ -353,6 +353,51 @@ pub(crate) fn apply_schema_on(conn: &Connection) -> Result<bool, rusqlite::Error
         CREATE INDEX IF NOT EXISTS idx_fav_fav     ON favorites(user_id, is_favorite, updated_at DESC);
 
         ------------------------------------------------------------------
+        -- HTML page collector
+        ------------------------------------------------------------------
+        -- One row per page identity. `content_hash` is what tells a re-visit
+        -- from a change: the fetch time moves on both, but only a change is
+        -- allowed to rewrite the search index.
+        CREATE TABLE IF NOT EXISTS web_pages (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            url           TEXT NOT NULL UNIQUE,
+            host          TEXT NOT NULL,
+            depth         INTEGER NOT NULL DEFAULT 0,
+            title         TEXT,
+            description   TEXT,
+            lang          TEXT,
+            canonical     TEXT,
+            headings      TEXT NOT NULL DEFAULT '[]',
+            text          TEXT,
+            links         TEXT NOT NULL DEFAULT '[]',
+            images        TEXT NOT NULL DEFAULT '[]',
+            status_code   INTEGER NOT NULL DEFAULT 200,
+            content_hash  TEXT NOT NULL,
+            etag          TEXT,
+            error         TEXT,
+            fetched_at    INTEGER NOT NULL,
+            created_at    INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_pages_host ON web_pages(host, fetched_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_web_pages_hash ON web_pages(content_hash);
+
+        -- A pending URL and a saved page are different things: a failed fetch
+        -- stays in the queue with a higher attempt count, while a saved page
+        -- is only revisited when a link points at it again.
+        CREATE TABLE IF NOT EXISTS web_page_queue (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            url         TEXT NOT NULL UNIQUE,
+            depth       INTEGER NOT NULL DEFAULT 0,
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            last_error  TEXT,
+            created_at  INTEGER NOT NULL,
+            picked_at   INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_page_queue_claim
+            ON web_page_queue(picked_at, id);
+
+        ------------------------------------------------------------------
         -- Sync bookkeeping
         ------------------------------------------------------------------
         CREATE TABLE IF NOT EXISTS sync_state (
@@ -396,6 +441,15 @@ pub(crate) fn apply_schema_on(conn: &Connection) -> Result<bool, rusqlite::Error
                 log_error(&format!("[db] индекс поиска не пересобран: {}", e));
             }
         }
+        let page_indexed: i64 = conn
+            .query_row("SELECT COUNT(*) FROM web_pages_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        let page_total = count(conn, "web_pages")?;
+        if page_indexed != page_total {
+            if let Err(e) = rebuild_page_fts(conn) {
+                log_error(&format!("[db] индекс страниц не пересобран: {}", e));
+            }
+        }
     }
 
     Ok(fts)
@@ -416,6 +470,17 @@ fn create_fts(conn: &Connection) -> Result<bool, rusqlite::Error> {
             alt_titles,
             tokenize = "unicode61 remove_diacritics 2"
         );
+        -- The page index is rebuilt from `web_pages` on every write, so it is a
+        -- plain FTS table whose rowid is the page id rather than an external
+        -- content table with triggers: a failed write cannot leave the two out
+        -- of step, and the rebuild below can always repair a crash.
+        CREATE VIRTUAL TABLE IF NOT EXISTS web_pages_fts USING fts5(
+            url UNINDEXED,
+            title,
+            description,
+            text,
+            tokenize = "unicode61 remove_diacritics 2"
+        );
         "#,
     ) {
         Ok(()) => Ok(true),
@@ -433,6 +498,21 @@ pub fn rebuild_fts(conn: &Connection) -> Result<usize, rusqlite::Error> {
          SELECT uid, COALESCE(title_romaji,''), COALESCE(title_english,''),
                 COALESCE(title_native,''), COALESCE(title_russian,''), COALESCE(alt_titles,'')
          FROM anime",
+        [],
+    )?;
+    Ok(n)
+}
+
+/// Rebuilds the page search index from `web_pages`.
+///
+/// Called after a page changes (not on every fetch) and on boot, so an index
+/// left half-written by a crash heals itself before the first request.
+pub fn rebuild_page_fts(conn: &Connection) -> Result<usize, rusqlite::Error> {
+    conn.execute("DELETE FROM web_pages_fts", [])?;
+    let n = conn.execute(
+        "INSERT INTO web_pages_fts (rowid, url, title, description, text)
+         SELECT id, url, COALESCE(title,''), COALESCE(description,''), COALESCE(text,'')
+         FROM web_pages",
         [],
     )?;
     Ok(n)

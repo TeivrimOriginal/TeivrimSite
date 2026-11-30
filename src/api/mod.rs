@@ -4,6 +4,7 @@ pub mod detail;
 pub mod favorites;
 pub mod handlers;
 pub mod images;
+pub mod pages;
 pub mod sitemap;
 pub mod stats;
 pub mod sync;
@@ -31,6 +32,14 @@ pub fn configure(
             .route("/genres", web::get().to(handlers::genres))
             .route("/genres/{id}/anime", web::get().to(handlers::genre_anime))
             .route("/stats", web::get().to(stats::stats))
+            // --- collected HTML pages ---
+            // `status` is registered before `{id}`: otherwise the word
+            // "status" is parsed as an id and every dashboard request 404s.
+            .route("/pages", web::get().to(pages::list))
+            .route("/pages/status", web::get().to(pages::status))
+            .route("/pages/{id}", web::get().to(pages::detail))
+            .route("/pages/collect", web::post().to(pages::collect))
+            .route("/pages/abort", web::post().to(pages::abort))
             // --- catalogue sync ---
             .route("/sync/status", web::get().to(sync::status))
             .route("/sync/start", web::post().to(sync::start))

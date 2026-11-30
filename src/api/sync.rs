@@ -94,7 +94,9 @@ pub async fn status(
     }
 }
 
-fn authorized(req: &HttpRequest, admin_token: Option<&str>) -> bool {
+/// Shared with the page collector so both gated endpoints apply exactly the
+/// same constant-time comparison against the same configured token.
+pub(crate) fn authorized(req: &HttpRequest, admin_token: Option<&str>) -> bool {
     let Some(expected) = admin_token.filter(|t| !t.is_empty()) else {
         return false;
     };

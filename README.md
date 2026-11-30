@@ -62,7 +62,14 @@ OpenSSL не нужно.
 | `SYNC_INTERVAL_SECS` | `86400` | как часто каталог пересобирается сам; `0` — только по запросу |
 | `ANILIST_CLIENT_ID` | — | поднимает лимит AniList с 30 до 90 запросов/мин |
 | `KITSU_ENRICH_LIMIT` | `2000` | сколько тайтлов обогащать персонажами (2 запроса на каждый) |
-| `SYNC_ADMIN_TOKEN` | — | без него `/api/sync/start` и `/api/sync/abort` отвечают 403 |
+| `SYNC_ADMIN_TOKEN` | — | без него `/api/sync/start`, `/api/sync/abort` и `/api/pages/*` admin-операции отвечают 403 |
+| `PAGE_SEEDS` | пусто | стартовые URL коллектора, через запятую |
+| `PAGE_ALLOWED_HOSTS` | пусто | дополнительные host/host:port, которым разрешён обход |
+| `PAGE_MAX_PAGES` | `200` | максимум страниц за один проход |
+| `PAGE_MAX_DEPTH` | `2` | глубина обхода ссылок от seed |
+| `PAGE_INTERVAL_SECS` | `3600` | периодический проход; `0` — только вручную/по boot |
+| `PAGE_COLLECT_ON_START` | `1` | запускать проход на старте, если есть seeds |
+| `PAGE_RPM` | `30` | лимит запросов коллектора в минуту |
 
 ### Ускорение импорта
 
@@ -94,6 +101,11 @@ OpenSSL не нужно.
 | `GET` | `/api/stats` | счётчики каталога |
 | `GET` | `/api/sync/status` | состояние импорта (публично) |
 | `GET` | `/api/img?u=` | прокси обложек с кэшем и allow-list хостов |
+| `GET` | `/api/pages` | собранные HTML-страницы: поиск, фильтр по host, пагинация |
+| `GET` | `/api/pages/status` | состояние коллектора и очередь |
+| `GET` | `/api/pages/{id}` | одна страница: заголовок, текст, ссылки, изображения |
+| `POST` | `/api/pages/collect` | поставить URL в очередь и запустить проход (admin token) |
+| `POST` | `/api/pages/abort` | остановить текущий проход (admin token) |
 
 #### Параметры `/api/anime`
 
@@ -165,6 +177,24 @@ MAL-запись 21 и Shikimori-запись 21 схлопывались в о�
 
 В `POST`/`PATCH` поле, которое не передано, **не меняется**; переданный `null`
 очищает значение.
+
+### Сборщик HTML-страниц
+
+Коллектор — отдельная подсистема от загрузчиков AniList/Kitsu/Shikimori. Он
+ходит только по allow-list хостов, хранит нормализованный текст/ссылки в SQLite
+и даёт поиск по страницам. Без `PAGE_SEEDS` и без ручной постановки в очередь
+ничего не качает.
+
+| Метод | Путь | Описание |
+|---|---|---|
+| `GET` | `/api/pages?q=&host=&sort=&page=&per_page=` | список страниц, `sort`: `recent`, `title`, `url`, `depth` |
+| `GET` | `/api/pages/status` | счётчики, очередь, лимиты, `running` |
+| `GET` | `/api/pages/{id}` | полная запись страницы |
+| `POST` | `/api/pages/collect` | `{ url }` или `{ urls: [...] }`, требует admin token |
+| `POST` | `/api/pages/abort` | остановить проход, требует admin token |
+
+`/api/pages/collect` и `/api/pages/abort` используют ту же проверку
+`X-Admin-Token`, что и `/api/sync/*`.
 
 ### Синхронизация
 
