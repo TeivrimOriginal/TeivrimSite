@@ -261,18 +261,23 @@ const MEDIA_FIELDS: &str = r#"
     }
 "#;
 
-pub fn build_query(page: u32, per_page: u32, sort: &str) -> String {
+pub fn build_query(page: u32, per_page: u32, sort: &str, media_type: &str) -> String {
     let sort = if SORTS.contains(&sort) { sort } else { "POPULARITY_DESC" };
+    let media_type = match media_type.trim().to_ascii_uppercase().as_str() {
+        "MANGA" => "MANGA",
+        _ => "ANIME",
+    };
     format!(
         r#"query {{
             Page(page: {page}, perPage: {per_page}) {{
                 pageInfo {{ hasNextPage total }}
-                media(type: ANIME, sort: [{sort}]) {{ {MEDIA_FIELDS} }}
+                media(type: {media_type}, sort: [{sort}]) {{ {MEDIA_FIELDS} }}
             }}
         }}"#,
         page = page,
         per_page = per_page,
         sort = sort,
+        media_type = media_type,
     )
 }
 
@@ -288,8 +293,9 @@ pub async fn fetch_page(
     page: u32,
     per_page: u32,
     sort: &str,
+    media_type: &str,
 ) -> Result<Fetched, String> {
-    let body = serde_json::json!({ "query": build_query(page, per_page, sort) });
+    let body = serde_json::json!({ "query": build_query(page, per_page, sort, media_type) });
     let value = up.post_json(API, &body).await?;
     parse_page(value)
 }
@@ -650,6 +656,14 @@ mod tests {
     }
 
     #[test]
+    fn build_query_accepts_manga_media_type() {
+        let q = build_query(1, 50, "POPULARITY_DESC", "MANGA");
+        assert!(q.contains("media(type: MANGA"));
+        let bad = build_query(1, 50, "POPULARITY_DESC", "bad");
+        assert!(bad.contains("media(type: ANIME"));
+    }
+
+    #[test]
     fn fuzzy_date_keeps_the_order_of_a_partial_date() {
         // Year + day but no month is nonsense input; it must degrade to the
         // year rather than inventing a month.
@@ -661,16 +675,17 @@ mod tests {
 
     #[test]
     fn build_query_interpolates_the_paging_arguments() {
-        let q = build_query(3, 50, "POPULARITY_DESC");
+        let q = build_query(3, 50, "POPULARITY_DESC", "ANIME");
         assert!(q.contains("Page(page: 3, perPage: 50)"));
         assert!(q.contains("sort: [POPULARITY_DESC]"));
+        assert!(q.contains("media(type: ANIME"));
     }
 
     #[test]
     fn build_query_falls_back_on_an_unknown_sort() {
         // The sort is interpolated into the query body, so an unrecognised
         // value must never reach the string.
-        let q = build_query(1, 10, "'; DROP TABLE Page; --");
+        let q = build_query(1, 10, "'; DROP TABLE Page; --", "ANIME");
         assert!(q.contains("sort: [POPULARITY_DESC]"));
         assert!(!q.contains("DROP TABLE"));
     }
@@ -678,7 +693,7 @@ mod tests {
     #[test]
     fn build_query_accepts_every_documented_sort() {
         for sort in SORTS {
-            let q = build_query(1, 50, sort);
+            let q = build_query(1, 50, sort, "ANIME");
             assert!(q.contains(&format!("sort: [{}]", sort)), "sort {}", sort);
         }
     }
@@ -687,7 +702,7 @@ mod tests {
     fn build_query_asks_for_the_fields_the_loader_maps() {
         // Dropping a field from MEDIA_FIELDS silently empties a section of the
         // detail page, so the contract is pinned here.
-        let q = build_query(1, 50, "ID");
+        let q = build_query(1, 50, "ID", "ANIME");
         for field in [
             "idMal", "countryOfOrigin", "isAdult", "seasonYear", "averageScore",
             "coverImage", "bannerImage", "streamingEpisodes", "externalLinks",

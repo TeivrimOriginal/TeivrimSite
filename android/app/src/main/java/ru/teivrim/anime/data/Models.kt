@@ -93,6 +93,7 @@ data class AnimeSummary(
     val seasonYear: Int? = null,
     val country: String? = null,
     val isAdult: Boolean = false,
+    val mediaType: String = "ANIME",
     val genres: List<Genre> = emptyList(),
 ) : CardData
 
@@ -204,6 +205,7 @@ data class AnimeDetail(
     val country: String? = null,
     val isAdult: Boolean = false,
     val isLicensed: Boolean? = null,
+    val mediaType: String = "ANIME",
     val season: String? = null,
     val seasonYear: Int? = null,
     val startDate: String? = null,
@@ -269,6 +271,7 @@ data class ListEntry(
     val seasonYear: Int? = null,
     val country: String? = null,
     val isAdult: Boolean = false,
+    val mediaType: String = "ANIME",
     val genres: List<Genre> = emptyList(),
     val library: LibraryEntry,
 ) : CardData

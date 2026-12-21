@@ -342,6 +342,46 @@ test('choosing a bucket chip switches the query and reloads', async () => {
     assert.equal(env.log.lastOf('/api/favorites').includes('status=paused'), true);
 });
 
+// ----------------------------------------------------------- media tabs
+
+test('the manga tab is read from the url and sent to the catalogue api', async () => {
+    // `media_type` decides which catalogue is shown; the default is anime, and
+    // a subtle difference (empty string vs ANIME) would make the manga tab
+    // empty on every visit via a bookmarked link.
+    const env = await open({ search: '?media_type=MANGA', total: 5 });
+    const q = new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams;
+    assert.equal(q.get('media_type'), 'MANGA');
+    assert.equal(cards(env).length, 5, 'манга не отрисована');
+});
+
+test('an unknown media type falls back to anime instead of an empty page', async () => {
+    const env = await open({ search: '?media_type=BADTYPE', total: 3 });
+    const q = new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams;
+    assert.equal(q.get('media_type'), 'ANIME');
+    assert.equal(cards(env).length, 3, 'каталог не показан');
+});
+
+test('the default anime tab is sent to the api but omitted from the url', async () => {
+    // The default must still reach the server (it filters the same table), yet
+    // it must not litter the address bar with a parameter that every visit
+    // would carry.
+    const env = await open({ total: 5 });
+    const q = new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams;
+    assert.equal(q.get('media_type'), 'ANIME');
+    assert.equal(env.currentUrl().searchParams.get('media_type'), null);
+});
+
+test('the watchlist asks for the media type of the chosen tab', async () => {
+    // The watchlist is shared by both catalogues; the manga tab must not show
+    // the anime rows it was never meant to filter down to.
+    const env = await open({ search: '?in_list=favorites&media_type=MANGA', total: 3 });
+    const q = new URL(env.log.lastOf('/api/favorites'), 'https://x.test').searchParams;
+    assert.equal(q.get('in_list') !== null || q.get('status') !== null || q.get('favorites') !== null, true);
+    assert.equal(q.get('media_type'), 'MANGA');
+    assert.equal(env.log.countOf('/api/anime'), 0, 'список пошёл в каталог');
+    assert.equal(cards(env).length, 3, 'манга-список не отрисован');
+});
+
 // --------------------------------------------------------------- filters
 
 test('a filter from the url is sent to the api and kept in the url', async () => {

@@ -45,6 +45,9 @@ pub struct ListFilter {
     pub status: Option<String>,
     /// `1` restricts to starred entries.
     pub favorites: Option<String>,
+    /// The watchlist is shared by both catalogues; the manga tab asks for
+    /// `MANGA`. Absent means anime, matching the catalogue endpoint.
+    pub media_type: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -214,6 +217,14 @@ fn filter_clause(user_id: i64, filter: &ListFilter) -> (String, Vec<Box<dyn rusq
     if matches!(filter.favorites.as_deref(), Some("1" | "true" | "yes")) {
         sql.push_str(" AND f.is_favorite = 1");
     }
+    let media = filter
+        .media_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("ANIME");
+    sql.push_str(" AND a.media_type = ?");
+    values.push(Box::new(if media.eq_ignore_ascii_case("MANGA") { "MANGA" } else { "ANIME" }.to_string()));
     (sql, values)
 }
 
@@ -231,7 +242,9 @@ pub fn list_with_anime(
     let (where_, values) = filter_clause(user_id, filter);
 
     let total: i64 = {
-        let sql = format!("SELECT COUNT(*) FROM favorites f{}", where_);
+        // The count and the list share the same filter clause, so the count
+        // has to join anime too: `filter_clause` filters on `a.media_type`.
+        let sql = format!("SELECT COUNT(*) FROM favorites f JOIN anime a ON a.uid = f.uid{}", where_);
         conn.query_row(&sql, rusqlite::params_from_iter(values.iter()), |r| r.get(0))?
     };
 
@@ -254,13 +267,15 @@ pub fn list_with_anime(
         let item = crate::api::catalog::summary_from_row(r)?;
         let library = LibraryEntry {
             uid: item.uid.clone(),
-            status: r.get(21)?,
-            is_favorite: r.get::<_, i64>(22)? == 1,
-            score: r.get(23)?,
-            progress: r.get(24)?,
-            episodes: r.get(25)?,
-            notes: r.get(26)?,
-            updated_at: r.get(27)?,
+            // 22 summary columns (media_type sits before genres_json), then
+            // the seven watchlist columns in the order selected above.
+            status: r.get(22)?,
+            is_favorite: r.get::<_, i64>(23)? == 1,
+            score: r.get(24)?,
+            progress: r.get(25)?,
+            episodes: r.get(26)?,
+            notes: r.get(27)?,
+            updated_at: r.get(28)?,
         };
         Ok(ListEntry { item, library })
     })?;
@@ -585,6 +600,7 @@ mod tests {
         ListFilter {
             status: status.map(|s| s.to_string()),
             favorites: favorites.map(|s| s.to_string()),
+            media_type: None,
             limit,
             offset,
         }
@@ -606,6 +622,28 @@ mod tests {
         assert_eq!(page.items[0].item.uid, "al:1");
         assert_eq!(page.items[0].item.title, "Shingeki no Kyojin");
         assert_eq!(page.items[0].library.status, "planned");
+    }
+
+    #[test]
+    fn the_watchlist_respects_the_media_type_tab() {
+        let db = test_db();
+        let uid = seed(&db);
+        upsert(&db.handle, uid, up("al:1")).unwrap();
+        db.conn()
+            .execute("UPDATE anime SET media_type = 'MANGA' WHERE uid = 'al:2'", [])
+            .unwrap();
+        upsert(&db.handle, uid, up("al:2")).unwrap();
+
+        let anime = list_with_anime(&db.conn(), uid, &ListFilter::default()).unwrap();
+        let manga = list_with_anime(
+            &db.conn(),
+            uid,
+            &ListFilter { media_type: Some("manga".into()), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(anime.items.iter().map(|e| e.item.uid.as_str()).collect::<Vec<_>>(), vec!["al:1"]);
+        assert_eq!(manga.items.iter().map(|e| e.item.uid.as_str()).collect::<Vec<_>>(), vec!["al:2"]);
+        assert_eq!(anime.items[0].library.status, "planned", "сдвинулась проекция списка");
     }
 
     #[test]

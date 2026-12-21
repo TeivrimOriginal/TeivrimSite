@@ -11,7 +11,11 @@
 
     const STRINGS = {
         ru: {
-            catalog: 'Каталог аниме',
+            catalog: 'Каталог',
+            catalog_anime: 'Каталог аниме',
+            catalog_manga: 'Каталог манги',
+            tab_anime: 'Аниме',
+            tab_manga: 'Манга',
             search_ph: 'Поиск по названию…',
             found: 'Найдено',
             loading: 'Загрузка…',
@@ -140,11 +144,19 @@
             season_fall: 'Осень',
             cat_title: 'Каталог аниме',
             cat_desc: 'Каталог аниме с русскими названиями, оценками, жанрами и описаниями. Данные AniList, Kitsu и Shikimori.',
+            cat_title_manga: 'Каталог манги',
+            cat_desc_manga: 'Каталог манги с русскими названиями, оценками, жанрами и описаниями. Данные AniList, Kitsu и Shikimori.',
             all_genres: 'Все жанры',
             catalog_size: 'аниме в каталоге',
+            catalog_size_anime: 'аниме в каталоге',
+            catalog_size_manga: 'манги в каталоге',
         },
         en: {
-            catalog: 'Anime Catalog',
+            catalog: 'Catalog',
+            catalog_anime: 'Anime catalog',
+            catalog_manga: 'Manga catalog',
+            tab_anime: 'Anime',
+            tab_manga: 'Manga',
             search_ph: 'Search by title…',
             found: 'Found',
             loading: 'Loading…',
@@ -273,8 +285,12 @@
             season_fall: 'Fall',
             cat_title: 'Anime Catalog',
             cat_desc: 'Anime catalogue with Russian titles, ratings, genres and descriptions. Data from AniList, Kitsu and Shikimori.',
+            cat_title_manga: 'Manga Catalog',
+            cat_desc_manga: 'Manga catalogue with Russian titles, ratings, genres and descriptions. Data from AniList, Kitsu and Shikimori.',
             all_genres: 'All genres',
             catalog_size: 'titles in the catalog',
+            catalog_size_anime: 'anime in catalog',
+            catalog_size_manga: 'manga in catalog',
         },
     };
 

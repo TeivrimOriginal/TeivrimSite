@@ -70,7 +70,8 @@ pub fn load_detail(
                 r.get::<_, Option<String>>(48)?, // recommendations_json
                 r.get::<_, Option<String>>(49)?, // characters_json
                 r.get::<_, Option<String>>(50)?, // staff_json
-                r.get::<_, Option<i64>>(51)?,    // updated_at
+                r.get::<_, Option<String>>(51)?, // media_type
+                r.get::<_, Option<i64>>(52)?,    // updated_at
             ))
         })
         .map_err(|e| match e {
@@ -160,7 +161,8 @@ pub fn load_detail(
         characters: parse_people(&row.49, true),
         staff: parse_people(&row.50, false),
         library: None,
-        updated_at: row.51,
+        updated_at: row.52,
+        media_type: row.51.clone().unwrap_or_else(|| "ANIME".to_string()),
     };
 
     // Prefer the curated genre list from `genres` (which carries Russian
@@ -191,7 +193,7 @@ const DETAIL_COLUMNS: &str = "a.anilist_id, a.kitsu_id, a.shikimori_id, a.mal_id
     a.genres_json, a.tags_json, a.studios_json, a.producers_json, a.licensors_json, \
     a.classifications_json, a.relations_json, a.external_links_json, a.streaming_json, \
     a.recommendations_json, a.characters_json, a.staff_json, \
-    a.updated_at";
+    a.media_type, a.updated_at";
 
     /// The column names in [`DETAIL_COLUMNS`], in order, with the `a.` prefix
     /// and the `\` line continuations removed.

@@ -54,6 +54,9 @@ pub struct ListQuery {
     pub has_trailer: Option<String>,
     /// Restrict to a user's watchlist / favourites. Requires a token.
     pub in_list: Option<String>,
+    /// `ANIME` or `MANGA`. Absent means anime, for backward compatibility with
+    /// bookmarks and the existing frontend.
+    pub media_type: Option<String>,
 }
 
 
@@ -85,6 +88,7 @@ pub struct AnimeSummary {
     pub season_year: Option<i64>,
     pub country: Option<String>,
     pub is_adult: bool,
+    pub media_type: String,
     pub genres: Vec<Genre>,
 }
 
@@ -249,6 +253,7 @@ pub struct AnimeDetail {
     pub country: Option<String>,
     pub is_adult: bool,
     pub is_licensed: Option<bool>,
+    pub media_type: String,
 
     pub season: Option<String>,
     pub season_year: Option<i64>,
@@ -470,6 +475,7 @@ mod tests {
             season_year: Some(2013),
             country: Some("JP".into()),
             is_adult: false,
+            media_type: "ANIME".into(),
             genres: vec![Genre {
                 id: 1,
                 slug: "action".into(),
@@ -489,7 +495,7 @@ mod tests {
         for key in [
             "uid", "title", "title_romaji", "title_english", "title_russian", "title_native",
             "cover", "cover_color", "score", "score_source", "format", "status", "episodes",
-            "duration", "year", "season", "season_year", "country", "is_adult", "genres",
+            "duration", "year", "season", "season_year", "country", "is_adult", "media_type", "genres",
         ] {
             assert!(v.get(key).is_some(), "в ответе нет поля {}", key);
         }
@@ -653,6 +659,7 @@ mod tests {
             country: Some("JP".into()),
             is_adult: false,
             is_licensed: Some(true),
+            media_type: "ANIME".into(),
             season: None,
             season_year: None,
             start_date: Some("2013-04-07".into()),

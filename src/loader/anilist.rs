@@ -10,7 +10,15 @@ const SOURCE: &str = "anilist";
 /// Guards against a pathological loop if AniList keeps reporting next pages.
 const MAX_PAGES: u32 = 4_000;
 
+/// AniList is the only source that can supply a complete manga catalogue:
+/// Kitsu and Shikimori are anime-only walkers. Each media type keeps its own
+/// checkpoints so an interrupted manga import never rewinds the anime one.
 pub async fn run(ctx: Ctx) -> Result<(), String> {
+    run_media(ctx.clone(), "ANIME").await?;
+    run_media(ctx, "MANGA").await
+}
+
+async fn run_media(ctx: Ctx, media_type: &str) -> Result<(), String> {
     let per_page = ctx.cfg.sync_page_size;
     let t0 = Instant::now();
 
@@ -20,7 +28,13 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             return Ok(());
         }
 
-        let task = format!("sort:{}", sort);
+        // The anime tasks keep their historical names so an existing
+        // installation resumes instead of re-importing everything.
+        let task = if media_type == "MANGA" {
+            format!("manga:sort:{}", sort)
+        } else {
+            format!("sort:{}", sort)
+        };
         let cp = with_conn(&ctx, |c| Ok(db::get_checkpoint(c, SOURCE, &task)))?;
 
         if cp.finished {
@@ -39,7 +53,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let mut last_reported = Instant::now();
 
         while page <= MAX_PAGES {
-            let (media, has_next) = match anilist::fetch_page(&ctx.sources.anilist, page, per_page, sort).await {
+            let (media, has_next) = match anilist::fetch_page(&ctx.sources.anilist, page, per_page, sort, media_type).await {
                 Ok(f) => (f.media, f.has_next),
                 Err(e) => {
                     // The upstream client already retried with backoff, so a
@@ -72,7 +86,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             let mut ok = 0i64;
             let mut touched: Vec<String> = Vec::with_capacity(media.len());
             for m in &media {
-                match with_conn(&ctx, |c| upsert(c, m)) {
+                match with_conn(&ctx, |c| upsert_as(c, m, media_type)) {
                     Ok(()) => {
                         ok += 1;
                         touched.push(format!("al:{}", m.id));
@@ -128,7 +142,13 @@ fn with_conn<T>(ctx: &Ctx, f: impl FnOnce(&Connection) -> Result<T, rusqlite::Er
     })
 }
 
+#[cfg(test)]
 fn upsert(conn: &Connection, m: &Media) -> Result<(), rusqlite::Error> {
+    upsert_as(conn, m, "ANIME")
+}
+
+fn upsert_as(conn: &Connection, m: &Media, media_type: &str) -> Result<(), rusqlite::Error> {
+    let media_type = if media_type == "MANGA" { "MANGA" } else { "ANIME" };
     let t = &m.title;
     let uid = format!("al:{}", m.id);
 
@@ -227,7 +247,7 @@ fn upsert(conn: &Connection, m: &Media) -> Result<(), rusqlite::Error> {
     conn.execute(
         r#"
         INSERT INTO anime (
-            uid, anilist_id, mal_id,
+            uid, anilist_id, mal_id, media_type,
             title_romaji, title_english, title_native, title_key, alt_titles,
             format, status, description, duration, episodes, chapters, volumes,
             country_of_origin, is_adult, is_licensed,
@@ -241,7 +261,7 @@ fn upsert(conn: &Connection, m: &Media) -> Result<(), rusqlite::Error> {
             external_links_json, streaming_json, recommendations_json,
             created_at, updated_at, anilist_synced_at
         ) VALUES (
-            :uid, :anilist_id, :mal_id,
+            :uid, :anilist_id, :mal_id, :media_type,
             :title_romaji, :title_english, :title_native, :title_key, :alt_titles,
             :format, :status, :description, :duration, :episodes, :chapters, :volumes,
             :country_of_origin, :is_adult, :is_licensed,
@@ -261,6 +281,7 @@ fn upsert(conn: &Connection, m: &Media) -> Result<(), rusqlite::Error> {
         ON CONFLICT(uid) DO UPDATE SET
             anilist_id   = COALESCE(excluded.anilist_id, anime.anilist_id),
             mal_id       = COALESCE(excluded.mal_id, anime.mal_id),
+            media_type   = excluded.media_type,
             title_romaji = COALESCE(excluded.title_romaji, anime.title_romaji),
             title_english= COALESCE(excluded.title_english, anime.title_english),
             title_native = COALESCE(excluded.title_native, anime.title_native),
@@ -314,6 +335,7 @@ fn upsert(conn: &Connection, m: &Media) -> Result<(), rusqlite::Error> {
             ":uid": uid,
             ":anilist_id": m.id,
             ":mal_id": m.id_mal,
+            ":media_type": media_type,
             ":title_romaji": t.romaji,
             ":title_english": t.english,
             ":title_native": t.native,
@@ -430,6 +452,17 @@ mod tests {
     }
 
     // ------------------------------------------------------------- mapping
+
+    #[test]
+    fn manga_rows_are_stored_with_their_media_type() {
+        let c = conn();
+        upsert_as(&c, &media(16498), "MANGA").unwrap();
+        assert_eq!(get_str(&c, "media_type").as_deref(), Some("MANGA"));
+        // The same uid imported as anime becomes anime — a stale row must not
+        // stay in the manga tab forever after a source reclassifies it.
+        upsert_as(&c, &media(16498), "ANIME").unwrap();
+        assert_eq!(get_str(&c, "media_type").as_deref(), Some("ANIME"));
+    }
 
     #[test]
     fn stores_a_row_under_the_anilist_uid() {

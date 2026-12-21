@@ -149,7 +149,7 @@ fn handle_legacy_db(db_path: &Path) {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn apply_schema(pool: &Pool) -> Result<bool, rusqlite::Error> {
     let conn = pool
@@ -206,6 +206,9 @@ pub(crate) fn apply_schema_on(conn: &Connection) -> Result<bool, rusqlite::Error
             country_of_origin   TEXT,
             is_adult            INTEGER NOT NULL DEFAULT 0,
             is_licensed         INTEGER,
+            -- 'ANIME' or 'MANGA'. Kept as text so the same table can hold both
+            -- catalogues without a second schema; the API filters on it.
+            media_type          TEXT NOT NULL DEFAULT 'ANIME',
 
             season              TEXT,
             season_year         INTEGER,
@@ -275,6 +278,7 @@ pub(crate) fn apply_schema_on(conn: &Connection) -> Result<bool, rusqlite::Error
         CREATE INDEX IF NOT EXISTS idx_anime_favourites  ON anime(favourites DESC);
         CREATE INDEX IF NOT EXISTS idx_anime_trending    ON anime(trending DESC);
         CREATE INDEX IF NOT EXISTS idx_anime_episodes    ON anime(episodes DESC);
+        CREATE INDEX IF NOT EXISTS idx_anime_media        ON anime(media_type, popularity DESC);
         -- Partial index: the "has a Russian title" filter is common and the
         -- predicate is selective, so this stays small.
         CREATE INDEX IF NOT EXISTS idx_anime_ru_present  ON anime(uid)
@@ -424,6 +428,21 @@ pub(crate) fn apply_schema_on(conn: &Connection) -> Result<bool, rusqlite::Error
         ));
         false
     });
+
+    // v2->v3: catalogue grew a media_type column so manga can live in the same
+    // table. Existing rows are anime by definition; the default keeps them.
+    let has_media: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('anime') WHERE name = 'media_type'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_media == 0 {
+        conn.execute_batch(
+            "ALTER TABLE anime ADD COLUMN media_type TEXT NOT NULL DEFAULT 'ANIME';",
+        )?;
+    }
 
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
 

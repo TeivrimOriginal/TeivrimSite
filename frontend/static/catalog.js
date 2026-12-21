@@ -46,6 +46,7 @@
         has_russian: '',
         has_trailer: '',
         in_list: '',
+        media_type: 'ANIME',
     });
 
     let state = defaults();
@@ -76,6 +77,7 @@
         // list endpoint filters on a status it knows, so an unknown bucket would
         // silently show the whole watchlist while the URL claims otherwise.
         if (next.in_list && !App.isListBucket(next.in_list)) next.in_list = '';
+        next.media_type = next.media_type === 'MANGA' ? 'MANGA' : 'ANIME';
         state = next;
         listMode = next.in_list !== '';
     }
@@ -84,7 +86,10 @@
         const p = new URLSearchParams();
         Object.keys(state).forEach((k) => {
             const v = state[k];
-            const isDefault = (k === 'sort' && v === 'popularity') || (v === '' && k !== 'sort') || (k === 'in_list' && v === '');
+            const isDefault = (k === 'sort' && v === 'popularity')
+                || (k === 'media_type' && v === 'ANIME')
+                || (v === '' && k !== 'sort')
+                || (k === 'in_list' && v === '');
             if (v && !isDefault) p.set(k, v);
         });
         const url = location.pathname + (p.toString() ? '?' + p.toString() : '');
@@ -242,7 +247,7 @@
     }
 
     async function loadList(pageNo) {
-        const q = { limit: PAGE_SIZE, offset: (pageNo - 1) * PAGE_SIZE };
+        const q = { limit: PAGE_SIZE, offset: (pageNo - 1) * PAGE_SIZE, media_type: mediaType() };
         // `favorites` is a separate flag on the endpoint, not a status, and
         // `all` means no status filter at all — which is a different thing from
         // filtering on a status named "". Anything else is a status the API
@@ -254,9 +259,55 @@
         return Api.get('/api/favorites', q);
     }
 
+    function mediaType() {
+        return state.media_type === 'MANGA' ? 'MANGA' : 'ANIME';
+    }
+
+    function syncMediaTabs() {
+        const mt = mediaType();
+        const isManga = mt === 'MANGA';
+        document.querySelectorAll('[data-media]').forEach((btn) => {
+            const active = btn.getAttribute('data-media') === mt;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+            btn.tabIndex = active ? 0 : -1;
+        });
+        const brand = document.querySelector('[data-i18n="catalog"]');
+        if (brand) {
+            const key = isManga ? 'catalog_manga' : 'catalog_anime';
+            brand.setAttribute('data-i18n', key);
+            brand.textContent = I18n.t(key);
+        }
+        document.title = I18n.t(isManga ? 'cat_title_manga' : 'cat_title');
+        const desc = document.querySelector('meta[name="description"]');
+        if (desc) desc.setAttribute('content', I18n.t(isManga ? 'cat_desc_manga' : 'cat_desc'));
+    }
+
+    function switchMedia(nextType) {
+        const mt = nextType === 'MANGA' ? 'MANGA' : 'ANIME';
+        if (state.media_type === mt) return;
+        // Formats, seasons and countries are source-dependent. Keeping a
+        // value from the other tab would produce a page that is always empty.
+        state.media_type = mt;
+        state.format = '';
+        state.status = '';
+        state.season = '';
+        state.genre = '';
+        state.country = '';
+        state.year_from = '';
+        state.year_to = '';
+        page = 1;
+        exhausted = false;
+        writeUrl(false);
+        syncMediaTabs();
+        activeFilterChips();
+        buildFilters();
+        load(true);
+    }
+
     function updateCount() {
-        const label = I18n.t('found') + ': ' + total.toLocaleString(I18n.lang === 'ru' ? 'ru-RU' : 'en-US');
-        $('#brand-count').textContent = label;
+        const n = total.toLocaleString(I18n.lang === 'ru' ? 'ru-RU' : 'en-US');
+        $('#brand-count').textContent = n + ' ' + I18n.t(mediaType() === 'MANGA' ? 'catalog_size_manga' : 'catalog_size_anime');
     }
 
     // ------------------------------------------------------------- filters
@@ -794,14 +845,19 @@
 
     function bind() {
         $('#btn-theme').addEventListener('click', () => Theme.toggle());
+        document.querySelectorAll('[data-media]').forEach((btn) => {
+            btn.addEventListener('click', () => switchMedia(btn.getAttribute('data-media')));
+        });
 
         $('#sheet-close').addEventListener('click', closeSheet);
         $('#sheet-backdrop').addEventListener('click', closeSheet);
         $('#sheet-apply').addEventListener('click', apply);
         $('#sheet-reset').addEventListener('click', () => {
             const sort = state.sort;
+            const mediaType = mediaType();
             state = defaults();
             state.sort = sort;
+            state.media_type = mediaType;
             buildFilters();
             apply();
         });
@@ -861,6 +917,7 @@
 
         document.addEventListener('langchange', () => {
             I18n.applyStatic(document);
+            syncMediaTabs();
             buildFilters();
             activeFilterChips();
             paintAccount();
@@ -896,9 +953,9 @@
         Theme.apply();
         I18n.setLang(I18n.lang);
         I18n.applyStatic(document);
-        document.title = I18n.t('catalog');
 
         readUrl();
+        syncMediaTabs();
         bind();
         activeFilterChips();
         searchInput().value = state.q;

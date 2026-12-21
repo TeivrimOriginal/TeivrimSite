@@ -159,6 +159,16 @@ pub fn build_where(
     if let Some(s) = q.status.as_deref().and_then(|v| norm_enum(v, "status")) {
         w.push("a.status = ?", SqlValue::Text(s));
     }
+    let media = q
+        .media_type
+        .as_deref()
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| !v.is_empty());
+    match media.as_deref() {
+        Some("MANGA") => w.push("a.media_type = ?", SqlValue::Text("MANGA".to_string())),
+        Some("ANIME") | None => w.push("a.media_type = ?", SqlValue::Text("ANIME".to_string())),
+        Some(other) => w.push("a.media_type = ?", SqlValue::Text(other.to_string())),
+    }
     if let Some(s) = q.season.as_deref().and_then(|v| norm_enum(v, "season")) {
         w.push("a.season = ?", SqlValue::Text(s));
     }
@@ -370,7 +380,7 @@ const SUMMARY_COLUMNS: &str = "a.uid, \
     a.cover_large, a.cover_medium, a.cover_small, a.cover_color, \
     a.score, a.score_source, a.format, a.status, a.episodes, a.duration, \
     a.start_year, a.season, a.season_year, a.country_of_origin, a.is_adult, \
-    a.genres_json";
+    a.media_type, a.genres_json";
 
 /// Exposed so the watchlist query can join onto the same projection and reuse
 /// the same row mapper.
@@ -402,7 +412,8 @@ pub fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AnimeSummary> {
     let cover_large: Option<String> = row.get(5)?;
     let cover_medium: Option<String> = row.get(6)?;
     let cover_small: Option<String> = row.get(7)?;
-    let genres_json: Option<String> = row.get(20)?;
+    let media_type: Option<String> = row.get(20)?;
+    let genres_json: Option<String> = row.get(21)?;
 
     let title = first_present([
         title_russian.clone(),
@@ -432,6 +443,7 @@ pub fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<AnimeSummary> {
         season_year: row.get(17)?,
         country: row.get(18)?,
         is_adult: row.get::<_, Option<i64>>(19)?.unwrap_or(0) == 1,
+        media_type: media_type.unwrap_or_else(|| "ANIME".to_string()),
         genres: parse_genres(&genres_json),
     })
 }
@@ -686,15 +698,15 @@ mod tests {
     #[test]
     fn an_empty_query_produces_no_where_clause() {
         let w = build_where(&q(json!({})), true, None, &no_genres());
-        assert_eq!(w.sql(), "");
-        assert!(w.values().is_empty());
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
+        assert_eq!(w.values(), &[SqlValue::Text("ANIME".to_string())]);
     }
 
     #[test]
     fn a_blank_search_term_is_ignored() {
         // `?q=%20` must not become `LIKE '%%'` and return the whole catalogue.
         let w = build_where(&q(json!({ "q": "   " })), false, None, &no_genres());
-        assert_eq!(w.sql(), "");
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
     }
 
     #[test]
@@ -712,8 +724,8 @@ mod tests {
         let w = build_where(&q(json!({ "q": "100%_" })), false, None, &no_genres());
         let sql = w.sql();
         assert!(sql.contains("ESCAPE '\\'"));
-        assert_eq!(w.values().len(), 5, "по одному параметру на каждое из пяти полей");
-        match &w.values()[0] {
+        assert_eq!(w.values().len(), 6, "по одному параметру на каждое из пяти полей + media_type");
+        match &w.values()[1] {
             SqlValue::Text(s) => assert_eq!(s, "%100\\%\\_%"),
             other => panic!("параметр не строка: {:?}", other),
         }
@@ -744,14 +756,14 @@ mod tests {
         let sql = w.sql();
         assert!(sql.contains("a.start_year >= ?"));
         assert!(sql.contains("a.start_year <= ?"));
-        assert_eq!(w.values().len(), 2);
+        assert_eq!(w.values().len(), 3);
     }
 
     #[test]
     fn a_single_year_shorthand_is_an_equality() {
         let w = build_where(&q(json!({ "year": "2013" })), true, None, &no_genres());
         assert!(w.sql().contains("a.start_year = ?"));
-        assert_eq!(w.values().len(), 1);
+        assert_eq!(w.values().len(), 2);
     }
 
     #[test]
@@ -765,13 +777,13 @@ mod tests {
             &no_genres(),
         );
         assert!(!w.sql().contains("a.start_year = ?"));
-        assert_eq!(w.values().len(), 2);
+        assert_eq!(w.values().len(), 3);
     }
 
     #[test]
     fn a_nonsense_year_shorthand_is_ignored() {
         let w = build_where(&q(json!({ "year": "1990s" })), true, None, &no_genres());
-        assert_eq!(w.sql(), "");
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
     }
 
     #[test]
@@ -790,7 +802,15 @@ mod tests {
                 other => panic!("параметр не строка: {:?}", other),
             })
             .collect();
-        assert_eq!(values, vec!["sci-fi".to_string(), "action".to_string(), "genre".to_string()]);
+        assert_eq!(
+            values,
+            vec![
+                "ANIME".to_string(),
+                "sci-fi".to_string(),
+                "action".to_string(),
+                "genre".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -806,7 +826,7 @@ mod tests {
     fn an_empty_genre_list_is_ignored() {
         // `?genre=,,,` must not become `IN (NULL)` and hide everything.
         let w = build_where(&q(json!({ "genre": " , , " })), true, None, &no_genres());
-        assert_eq!(w.sql(), "");
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
     }
 
     #[test]
@@ -819,7 +839,10 @@ mod tests {
             .contains("a.is_adult = 0"));
         // An unrecognised flag is no filter: the old `?adult=true` had to keep
         // working, and anything else must not exclude the adult titles.
-        assert_eq!(build_where(&q(json!({ "adult": "maybe" })), true, None, &no_genres()).sql(), "");
+        assert_eq!(
+            build_where(&q(json!({ "adult": "maybe" })), true, None, &no_genres()).sql(),
+            " WHERE a.media_type = ?"
+        );
         assert!(build_where(&q(json!({ "has_russian": "yes" })), true, None, &no_genres())
             .sql()
             .contains("a.title_russian IS NOT NULL"));
@@ -833,11 +856,14 @@ mod tests {
         // Anonymous: silently ignoring the parameter is right, otherwise the
         // catalogue would come back empty for anyone not logged in.
         let w = build_where(&q(json!({ "in_list": "favorites" })), true, None, &no_genres());
-        assert_eq!(w.sql(), "");
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
 
         let w = build_where(&q(json!({ "in_list": "favorites" })), true, Some(7), &no_genres());
         assert!(w.sql().contains("favorites"));
-        assert_eq!(w.values(), &[SqlValue::Integer(7)]);
+        assert_eq!(
+            w.values(),
+            &[SqlValue::Text("ANIME".to_string()), SqlValue::Integer(7)]
+        );
     }
 
     #[test]
@@ -846,10 +872,10 @@ mod tests {
         // bucket must not be honoured or the UI would show an empty tab.
         let w = build_where(&q(json!({ "in_list": "watching" })), true, Some(7), &no_genres());
         assert!(w.sql().contains("AND status = ?"));
-        assert_eq!(w.values().len(), 2);
+        assert_eq!(w.values().len(), 3);
 
         let w = build_where(&q(json!({ "in_list": "nonsense" })), true, Some(7), &no_genres());
-        assert_eq!(w.sql(), "");
+        assert_eq!(w.sql(), " WHERE a.media_type = ?");
     }
 
     #[test]
@@ -862,8 +888,8 @@ mod tests {
         );
         let sql = w.sql();
         assert!(sql.starts_with(" WHERE "));
-        assert_eq!(sql.matches(" AND ").count(), 2);
-        assert_eq!(w.values().len(), 3);
+        assert_eq!(sql.matches(" AND ").count(), 3);
+        assert_eq!(w.values().len(), 4);
     }
 
     // ------------------------------------------------------------ fts_expr
@@ -1023,12 +1049,12 @@ mod tests {
                 cover_large, cover_medium, cover_small, cover_color,
                 score_source, format, status, season, country_of_origin,
                 is_adult, start_year, season_year, duration, episodes,
-                score, genres_json
+                score, media_type, genres_json
              ) VALUES (
                 'al:1', 'romaji', 'english', 'russian', 'native',
                 'large', 'medium', 'small', '#abcdef',
                 'anilist', 'TV', 'FINISHED', 'spring', 'Japan',
-                1, 2013, 2013, 24, 25, 84, '[\"Боевик\"]'
+                1, 2013, 2013, 24, 25, 84, 'MANGA', '[\"Боевик\"]'
              )",
             [],
         )
@@ -1059,6 +1085,7 @@ mod tests {
         assert_eq!(row.season_year, Some(2013));
         assert_eq!(row.duration, Some(24));
         assert_eq!(row.episodes, Some(25));
+        assert_eq!(row.media_type, "MANGA");
         assert_eq!(row.genres.len(), 1);
         assert_eq!(row.genres[0].name, "Боевик");
     }

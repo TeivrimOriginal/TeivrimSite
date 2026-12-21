@@ -114,7 +114,8 @@ OpenSSL не нужно.
 `year`, `year_from`, `year_to`, `score_from`, `score_to`,
 `duration_from`, `duration_to`, `episodes_from`, `episodes_to`,
 `adult` (`no` / `only`), `licensed` (`yes` / `no` / `only`),
-`has_russian` (`yes`), `has_trailer` (`yes`), `in_list`.
+`has_russian` (`yes`), `has_trailer` (`yes`), `in_list`,
+`media_type` (`ANIME` по умолчанию / `MANGA`).
 
 `has_russian` принимает и короткое имя `has_ru` — это алиас, оставшийся для
 закладок со старой сборки; описывать его здесь незачем, новому клиенту он не
@@ -165,7 +166,7 @@ MAL-запись 21 и Shikimori-запись 21 схлопывались в о�
 
 | Метод | Путь | Описание |
 |---|---|---|
-| `GET` | `/api/favorites?status=&favorites=&limit=&offset=` | записи вместе с данными аниме |
+| `GET` | `/api/favorites?status=&favorites=&media_type=&limit=&offset=` | записи вместе с данными аниме |
 | `GET` | `/api/favorites/counts` | счётчики по статусам |
 | `POST` | `/api/favorites` | создать/обновить `{ uid, status, is_favorite, score, progress, notes }` |
 | `PATCH` | `/api/favorites/{uid}` | то же частично |
