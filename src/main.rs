@@ -274,6 +274,9 @@ fn pages(cfg: &mut web::ServiceConfig, root: PathBuf) {
         ("/robots.txt", "robots.txt"),
         ("/manifest.webmanifest", "manifest.webmanifest"),
         ("/favicon.ico", "static/icon-192.png"),
+        // The operator page for collected pages.
+        ("/pages", "pages.html"),
+        ("/pages.html", "pages.html"),
     ] {
         cfg.route(
             path,
