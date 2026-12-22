@@ -84,9 +84,19 @@ class Text {
     }
 }
 
-/** The subset of CSS selectors the scripts use: `#id`, `.class`, `tag`. */
+/**
+ * The subset of CSS selectors the scripts use: `#id`, `.class`, `tag`, and the
+ * `[data-media]` attribute selectors the media tabs use.
+ */
 function matches(el, selector) {
     const s = String(selector).trim();
+    if (s.startsWith('[')) {
+        const m = /^\[\s*([\w-]+)\s*(?:=\s*"([^"]*)")?\s*\]$/.exec(s);
+        if (!m) return false;
+        const name = m[1];
+        if (!Object.prototype.hasOwnProperty.call(el.attributes, name)) return false;
+        return m[2] === undefined ? true : el.attributes[name] === m[2];
+    }
     if (s.startsWith('#')) return el.id === s.slice(1);
     if (s.startsWith('.')) {
         return String(el.className || '').split(/\s+/).includes(s.slice(1));
@@ -492,7 +502,11 @@ export function createEnv({ url = 'https://example.test/', lang = null } = {}) {
     // The tree is searched first, so a selector the script satisfied with a
     // node it built itself resolves to that node rather than to a placeholder.
     doc.querySelector = (sel) => doc.body.querySelector(sel);
-    doc.querySelectorAll = () => [];
+    // The document is not special: its querySelectorAll walks the same tree as
+    // any element, so a tab the page built is findable through it. Returning a
+    // constant empty list would make every `document.querySelectorAll(...)`
+    // lie, which is how the media tabs stayed unreachable from the suite.
+    doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
     doc.getElementById = (id) => doc.querySelector('#' + id);
     doc.addEventListener = (type, fn) => {
         (doc._listeners[type] || (doc._listeners[type] = [])).push(fn);

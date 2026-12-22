@@ -121,6 +121,41 @@ async function open({ search = '', total = 0, user = null, signedIn = false } = 
     return env;
 }
 
+/**
+ * Boots the page with the media tabs already in the document, the way
+ * index.html declares them, before the scripts bind to them. The harness does
+ * not load index.html, so a test that wants the tabs to exist has to seed
+ * them here — otherwise `document.querySelectorAll('[data-media]')` finds
+ * nothing and the switch handlers never bind.
+ */
+async function openWithTabs({ search = '', total = 0, signedIn = false } = {}) {
+    const env = createEnv({ url: 'https://x.test/' + search });
+    const nav = env.doc.createElement('div');
+    nav.className = 'mediatabs';
+    for (const type of ['ANIME', 'MANGA']) {
+        const btn = env.doc.createElement('button');
+        btn.className = 'mediatab';
+        btn.setAttribute('data-media', type);
+        btn.setAttribute('type', 'button');
+        btn.setAttribute('role', 'tab');
+        btn.textContent = type;
+        nav.appendChild(btn);
+    }
+    env.doc.body.appendChild(nav);
+    if (signedIn) env.storage.setItem('anime.token', 'tok');
+    env.log
+        .on('/api/filters', { body: FILTERS })
+        .on('/api/genres', { body: GENRES })
+        .on('/api/auth/me', { body: { id: 1, username: 'u', email: null, created_at: 1 } })
+        .on('/api/anime', catalogue(total))
+        .on('/api/favorites', watchlist(total))
+        .on('/api/search/suggest', { body: [] });
+    env.load('static/app.js');
+    env.load('static/catalog.js');
+    await env.settle();
+    return env;
+}
+
 /** The catalogue pages asked for so far, in order. */
 const pages = (env) =>
     env.log
@@ -380,6 +415,53 @@ test('the watchlist asks for the media type of the chosen tab', async () => {
     assert.equal(q.get('media_type'), 'MANGA');
     assert.equal(env.log.countOf('/api/anime'), 0, 'список пошёл в каталог');
     assert.equal(cards(env).length, 3, 'манга-список не отрисован');
+});
+
+// --------------------------------------------------- switching the tab
+
+test('clicking the manga tab switches the catalogue and the url', async () => {
+    const env = await openWithTabs({ total: 5 });
+    const tab = (type) => env.node('[data-media="' + type + '"]');
+    assert.equal(tab('MANGA').getAttribute('aria-selected'), 'false');
+    assert.equal(tab('ANIME').classList.contains('is-active'), true, 'аниме не отмечена');
+
+    tab('MANGA').fire('click');
+    await env.settle();
+
+    const q = new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams;
+    assert.equal(q.get('media_type'), 'MANGA', 'в запрос ушло не то media_type');
+    assert.equal(env.currentUrl().searchParams.get('media_type'), 'MANGA', 'url не записала media_type');
+    assert.equal(tab('MANGA').classList.contains('is-active'), true, 'манга не отмечена');
+    assert.equal(tab('MANGA').getAttribute('aria-selected'), 'true');
+    assert.equal(tab('ANIME').classList.contains('is-active'), false, 'аниме осталась отмечена');
+});
+
+test('switching tabs clears the source-dependent filters of the previous tab', async () => {
+    // Formats, seasons, countries and year ranges are per-source. Keeping one
+    // from the anime tab under the manga tab yields a page that is always
+    // empty, which reads as a bug in the manga catalogue, not in the filter.
+    const env = await openWithTabs({ search: '?genre=action&year_from=2010', total: 5 });
+    const tab = (type) => env.node('[data-media="' + type + '"]');
+    // The anime catalogue is already loaded with those filters.
+    assert.equal(new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams.get('genre'), 'action');
+
+    tab('MANGA').fire('click');
+    await env.settle();
+
+    const q = new URL(env.log.lastOf('/api/anime'), 'https://x.test').searchParams;
+    assert.equal(q.get('media_type'), 'MANGA');
+    assert.equal(q.get('genre'), null, 'фильтр жанра удержался в манга');
+    assert.equal(q.get('year_from'), null, 'фильтр года удержался в манга');
+    assert.equal(tab('MANGA').classList.contains('is-active'), true);
+});
+
+test('switching to the tab already active does not reload', async () => {
+    const env = await openWithTabs({ total: 5 });
+    const tab = (type) => env.node('[data-media="' + type + '"]');
+    const before = env.log.countOf('/api/anime');
+    tab('ANIME').fire('click');
+    await env.settle();
+    assert.equal(env.log.countOf('/api/anime'), before, 'повторный клик перезагрузил каталог');
 });
 
 // --------------------------------------------------------------- filters
