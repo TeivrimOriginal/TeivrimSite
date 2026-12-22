@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Страницы</title>
+<meta name="description" content="Страницы, собранные коллектором: заголовок, хост, дата, глубина.">
+<meta name="theme-color" content="#0d0d10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f9" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark light">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Страницы">
+<meta property="og:description" content="Страницы, собранные коллектором.">
+<meta property="og:image" content="/static/icon-512.png">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<header class="appbar">
+    <div class="appbar__inner">
+        <a class="icon-btn" href="/" data-i18n-title="back" title="Назад" aria-label="Назад">&#8592;</a>
+        <span class="brand" id="head-title" data-i18n="pages_title">Собранные страницы</span>
+        <span class="appbar__spacer"></span>
+        <button class="icon-btn" id="btn-theme" type="button" data-i18n-title="theme" title="Тема" aria-label="Переключить тему">&#9680;</button>
+        <a class="avatar" id="btn-account" href="/" data-i18n-title="account" title="Аккаунт" aria-label="Аккаунт">?</a>
+    </div>
+</header>
+
+<main class="pages">
+    <div class="pages__tools">
+        <input class="pages__search" id="pages-search" type="search" autocomplete="off"
+               data-i18n-ph="pages_search_ph" placeholder="Поиск по заголовку…"
+               aria-label="Поиск по заголовку">
+        <label class="pages__sort">
+            <span data-i18n="pages_sort">Сортировка</span>
+            <select id="pages-sort" aria-label="Сортировка">
+                <option value="recent" data-i18n="page_recent">Сначала новые</option>
+                <option value="title" data-i18n="page_title">По заголовку</option>
+                <option value="url" data-i18n="page_url">По URL</option>
+                <option value="depth" data-i18n="page_depth">По глубине</option>
+            </select>
+        </label>
+    </div>
+
+    <div class="pages__status" id="pages-status" hidden></div>
+    <div class="pages__list" id="pages-list"></div>
+    <div class="pages__empty" id="pages-empty" hidden></div>
+    <nav class="pages__pager" id="pages-pager" hidden>
+        <button class="btn btn--ghost" id="pages-prev" type="button">&#8592;</button>
+        <span class="pages__page-label" id="pages-page-label"></span>
+        <button class="btn btn--ghost" id="pages-next" type="button">&#8594;</button>
+    </nav>
+</main>
+
+<script src="/static/app.js"></script>
+<script src="/static/pages.js" defer></script>
+</body>
+</html>

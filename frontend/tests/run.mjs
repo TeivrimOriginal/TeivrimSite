@@ -6,3 +6,4 @@ import './env.test.mjs';
 import './app.test.mjs';
 import './catalog.test.mjs';
 import './detail.test.mjs';
+import './pages.test.mjs';
