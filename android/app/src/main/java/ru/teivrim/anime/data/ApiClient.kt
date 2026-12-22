@@ -3,6 +3,7 @@ package ru.teivrim.anime.data
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
 import okhttp3.HttpUrl
@@ -45,6 +46,7 @@ sealed class ApiException(message: String, cause: Throwable? = null) : Exception
  * OkHttp is already required for connection pooling, so the extra cost of not
  * using Retrofit is close to zero.
  */
+@OptIn(ExperimentalSerializationApi::class)
 class ApiClient(
     private val baseUrl: String,
     private val tokenProvider: () -> String?,
