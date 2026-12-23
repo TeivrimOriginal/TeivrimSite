@@ -259,6 +259,7 @@ mod tests {
             "catalog.test.mjs",
             "detail.test.mjs",
             "pages.test.mjs",
+            "page.test.mjs",
         ];
         for name in suites {
             assert!(

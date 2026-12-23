@@ -89,7 +89,11 @@
         for (const row of items) {
             const host = row.host || '';
             const title = row.title || row.url || I18n.t('page_empty');
-            const link = row.url || '#';
+            // The card opens the page's own reader screen rather than the
+            // original site; the reader links out to the source.
+            const link = row.id !== undefined && row.id !== null
+                ? '/page/' + encodeURIComponent(String(row.id))
+                : (row.url || '#');
             const node = el('a', { class: 'page', href: link, 'aria-label': title }, [
                 el('div', { class: 'page__head' }, [
                     el('h3', { class: 'page__title', text: title }),

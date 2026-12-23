@@ -730,7 +730,7 @@ fn read_root(name: &str) -> String {
         let en = strings_table(&app, "en");
 
         let mut used: BTreeSet<String> = BTreeSet::new();
-        for name in ["app.js", "catalog.js", "detail.js"] {
+        for name in ["app.js", "catalog.js", "detail.js", "pages.js", "page.js"] {
             let source = read_static(name);
             for line in source.lines() {
                 let code = line.split("//").next().unwrap_or("");
@@ -762,7 +762,7 @@ fn read_root(name: &str) -> String {
         let ru = strings_table(&read_static("app.js"), "ru");
         let en = strings_table(&read_static("app.js"), "en");
         let mut used: BTreeSet<String> = BTreeSet::new();
-        for page in ["index.html", "anime.html", "pages.html"] {
+        for page in ["index.html", "anime.html", "pages.html", "page.html"] {
             let html = read(page);
             let mut rest = html.as_str();
             while let Some(at) = rest.find("data-i18n") {

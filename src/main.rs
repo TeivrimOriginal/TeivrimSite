@@ -249,6 +249,18 @@ fn pages(cfg: &mut web::ServiceConfig, root: PathBuf) {
         }),
     );
 
+    // Client-side route: /page/123 — the reader for one collected page.
+    cfg.route(
+        "/page/{id}",
+        web::get().to({
+            let root = root.clone();
+            move |req: HttpRequest, _id: web::Path<String>| {
+                let root = root.clone();
+                async move { http::static_files::serve(&req, &root, "page.html").await }
+            }
+        }),
+    );
+
     cfg.service(
         web::resource("/static/{path:.*}").route(web::get().to({
             let root = root.clone();
@@ -314,4 +326,50 @@ fn num_workers() -> usize {
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::http::StatusCode;
+    use actix_web::{test, App};
+
+    /// A frontend entry point that resolves to the JSON 404 instead of its shell
+    /// is the worst kind of break: the address looks right, the page is blank,
+    /// and only the browser network tab says why. So each entry point is asked
+    /// for through the real route table and has to answer its own script.
+    #[actix_web::test]
+    async fn the_frontend_entry_points_serve_their_own_shells() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend");
+        let app = test::init_service(
+            App::new().configure(api_routes(
+                root,
+                100,
+                Vec::new(),
+                "https://anime.test".to_string(),
+            )),
+        )
+        .await;
+
+        for (uri, script) in [
+            ("/", "/static/catalog.js"),
+            ("/anime/al:16498", "/static/detail.js"),
+            ("/pages", "/static/pages.js"),
+            ("/pages.html", "/static/pages.js"),
+            ("/page/42", "/static/page.js"),
+        ] {
+            let res = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{} не отдал оболочку", uri);
+            let body = actix_web::body::to_bytes(res.into_body())
+                .await
+                .expect("тело ответа");
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains(script),
+                "{} отдал не ту оболочку: в ответе нет {}",
+                uri,
+                script
+            );
+        }
+    }
 }

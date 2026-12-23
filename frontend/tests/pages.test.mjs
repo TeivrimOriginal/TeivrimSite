@@ -71,7 +71,7 @@ test('the first page of collected pages is rendered with title and host', async 
     assert.equal(textOf(cards[0].querySelector('.page__title')), 'Page 1');
     assert.equal(textOf(cards[0].querySelector('.page__host')), 'example.test');
     const hrefs = cards.map((c) => c.getAttribute('href'));
-    assert.deepEqual(hrefs, ['https://example.test/page/1', 'https://example.test/page/2', 'https://example.test/page/3']);
+    assert.deepEqual(hrefs, ['/page/1', '/page/2', '/page/3']);
 });
 
 test('the catalogue asks for the page, the size and the default sort', async () => {
