@@ -790,8 +790,14 @@ mod tests {
         conn.execute("UPDATE sync_state SET finished = 1", []).expect("закрыть");
     }
 
-    #[test]
-    fn a_pass_that_ends_with_open_tasks_says_so() {
+    #[tokio::test]
+    async fn a_pass_that_ends_with_open_tasks_says_so() {
+        // The message comes from the process-wide abort flag, so a test that
+        // sets or clears it concurrently decides what this one asserts — it
+        // did, once, and this test read "остановлена по запросу". The crate
+        // lock keeps the flag still for the whole test.
+        let _serial = RUN_FLAG_LOCK.lock().await;
+        clear_abort();
         let ctx = idle_ctx();
         {
             let c = ctx.db.conn().unwrap();
