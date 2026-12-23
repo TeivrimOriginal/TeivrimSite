@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Консоль коллектора</title>
+<meta name="description" content="Состояние коллектора страниц: счётчики, очередь, ручной запуск сбора и остановка прохода.">
+<meta name="theme-color" content="#0d0d10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f9" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark light">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Консоль коллектора">
+<meta property="og:description" content="Состояние коллектора страниц и очередь.">
+<meta property="og:image" content="/static/icon-512.png">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+
+<header class="appbar">
+    <div class="appbar__inner">
+        <a class="icon-btn" href="/pages.html" data-i18n-title="back" title="Назад" aria-label="Назад">&#8592;</a>
+        <span class="brand" id="head-title" data-i18n="collector_title">Консоль коллектора</span>
+        <span class="appbar__spacer"></span>
+        <button class="icon-btn" id="btn-theme" type="button" data-i18n-title="theme" title="Тема" aria-label="Переключить тему">&#9680;</button>
+        <a class="avatar" id="btn-account" href="/" data-i18n-title="account" title="Аккаунт" aria-label="Аккаунт">?</a>
+    </div>
+</header>
+
+<main class="collector" id="collector-root">
+    <div class="collector__bar">
+        <span class="collector__running" id="collector-running"></span>
+        <button class="btn btn--ghost btn--sm" id="collector-refresh" type="button" data-i18n="collector_refresh">Обновить</button>
+        <button class="btn btn--ghost btn--sm" id="collector-abort" type="button" data-i18n="collector_abort">Остановить проход</button>
+    </div>
+
+    <div class="collector__status" id="collector-status" hidden></div>
+    <div class="collector__stats" id="collector-stats"></div>
+
+    <section class="collector__section">
+        <h2 class="collector__section-title" data-i18n="collector_queue">Очередь</h2>
+        <div class="collector__queue" id="collector-queue"></div>
+    </section>
+
+    <section class="collector__section">
+        <h2 class="collector__section-title" data-i18n="collector_collect">Поставить в очередь</h2>
+        <textarea class="collector__urls" id="collector-urls" rows="4"
+                  data-i18n-ph="collector_urls_ph" placeholder="Адреса по одному на строку…"
+                  aria-label="Адреса для сбора"></textarea>
+        <input class="collector__token" id="collector-token" type="password" autocomplete="off"
+               data-i18n-ph="collector_token_ph" placeholder="X-Admin-Token…"
+               aria-label="Admin-токен">
+        <button class="btn btn--primary" id="collector-submit" type="button" data-i18n="collector_collect">Поставить в очередь</button>
+        <div class="collector__result" id="collector-result" hidden></div>
+    </section>
+</main>
+
+<script src="/static/app.js"></script>
+<script src="/static/collector.js" defer></script>
+</body>
+</html>

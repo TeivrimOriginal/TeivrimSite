@@ -8,3 +8,4 @@ import './catalog.test.mjs';
 import './detail.test.mjs';
 import './pages.test.mjs';
 import './page.test.mjs';
+import './collector.test.mjs';

@@ -289,6 +289,9 @@ fn pages(cfg: &mut web::ServiceConfig, root: PathBuf) {
         // The operator page for collected pages.
         ("/pages", "pages.html"),
         ("/pages.html", "pages.html"),
+        // The operator console: status, queue, manual collection.
+        ("/collector", "collector.html"),
+        ("/collector.html", "collector.html"),
     ] {
         cfg.route(
             path,
@@ -357,6 +360,8 @@ mod tests {
             ("/pages", "/static/pages.js"),
             ("/pages.html", "/static/pages.js"),
             ("/page/42", "/static/page.js"),
+            ("/collector", "/static/collector.js"),
+            ("/collector.html", "/static/collector.js"),
         ] {
             let res = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
             assert_eq!(res.status(), StatusCode::OK, "{} не отдал оболочку", uri);
